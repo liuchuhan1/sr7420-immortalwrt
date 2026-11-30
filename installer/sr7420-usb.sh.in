@@ -8,6 +8,10 @@ RELEASE=sr7420-usb44
 DEFAULT_URL=__BUNDLE_URL__
 DEFAULT_SHA=__BUNDLE_SHA256__
 WOE_TX=__WOE_TX__
+SMP=__SMP__
+PARK_MODULE=sr7420_cpu1_park.ko
+PARK_SHA=__PARK_SHA256__
+LAYOUT_SHA=__STOCK_LAYOUT_SHA256__
 WOE_MARKER=sr7420-woe-tx-v1
 WOE_FIRMWARE=lib/firmware/zte/zx279133/mcode_qca9224_v2.bin
 WOE_STOCK=/etc/mcode_133/mcode_qca9224_v2.bin
@@ -16,7 +20,7 @@ case "$0" in */*) SELF_BASE=${0%/*};; *) SELF_BASE=.;; esac
 SELF_DIR=$(CDPATH= cd "$SELF_BASE" && pwd)
 CMD=${1:-install}; [ $# -eq 0 ] || shift
 DEV= SERIAL= OFFLINE= URL= WANT_SHA= ERASE=0 HTTP_LOCAL=0 LOAD_ONLY=0 BOOT_AFTER=0 RETRY=0 PERSISTENT=0 WORK_MOUNTED=0
-WORK= BM= RM= POLICY_STAGE= REQUEST_STAGE= LOCKED=0 KERNEL_LOADED_BY_US=0
+WORK= BM= RM= POLICY_STAGE= REQUEST_STAGE= LOCKED=0 KERNEL_LOADED_BY_US=0 PARK_LOADED_BY_US=0
 AUTO_PIN=
 log() { printf '%s\n' "SR7420-USB: $*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -103,6 +107,24 @@ verify_manifest() {
   [ "$(hash_file "$base/$name")" = "$digest" ] || return 1
  done <"$manifest"
 }
+verify_park_payload() (
+ [ "$SMP" = 1 ] || exit 0
+ dir=$1
+ for name in "$PARK_MODULE" stock-module-layout; do
+  case "$name" in "$PARK_MODULE") digest=$PARK_SHA;; *) digest=$LAYOUT_SHA;; esac
+  [ "${#digest}" -eq 64 ] && [ -f "$dir/$name" ] && [ ! -L "$dir/$name" ] &&
+   [ "$(awk -v name="$name" '$2==name {print $1}' "$dir/boot.sha256")" = "$digest" ] &&
+   [ "$(hash_file "$dir/$name")" = "$digest" ] || exit 1
+ done
+ [ -x "$dir/stock-module-layout" ]
+)
+check_stock_park_layout() {
+ for witness in dcdp wltbl; do
+  [ "$(cat "/sys/module/$witness/initstate" 2>/dev/null)" = live ] || continue
+  "$1/stock-module-layout" "/kmodule/$witness.ko" "$witness" && return 0
+ done
+ return 1
+}
 verify_autostart_payload() {
  [ "$(awk '{print $2}' "$SELF_DIR/autostart/autostart.sha256")" = "$(printf '%s\n' dlspeed-hook.sh dlspeed-manage.sh guest-config.sh host.sh manage.sh)" ] &&
   verify_manifest "$SELF_DIR/autostart" "$SELF_DIR/autostart/autostart.sha256"
@@ -119,6 +141,7 @@ esac
 [ -r /proc/self/mountinfo ] || die 'mountinfo is required'
 cleanup() {
  set +e
+ if [ "$PARK_LOADED_BY_US" = 1 ]; then rmmod sr7420_cpu1_park; fi
  if [ "$KERNEL_LOADED_BY_US" = 1 ]; then "$STAGE/kexec" -c -u >/dev/null 2>&1; fi
  if [ -n "$REQUEST_STAGE" ]; then rm -f "$REQUEST_STAGE/request"; rmdir "$REQUEST_STAGE"; fi
  if [ -n "$POLICY_STAGE" ]; then
@@ -278,6 +301,7 @@ probe_installed() {
  verify_manifest "$BM" "$BM/boot.sha256" || return 1
  verify_manifest "$BM" "$BM/device.sha256" || return 1
  [ -x "$BM/kexec" ] && [ -x "$BM/pci-quiesce" ] || return 1
+ verify_park_payload "$BM" || return 1
  mount -t ext4 -o ro,noload "${DEV}2" "$WORK/root" 2>/dev/null || return 1
  RM=$WORK/root
  [ "$(cat "$RM/etc/sr7420-usb-release" 2>/dev/null)" = "$RELEASE" ] || return 1
@@ -340,12 +364,16 @@ if [ "$CMD" = install ] && [ "$INSTALLED" = 0 ]; then
  PAYLOAD=$WORK/unpack
  [ "$(cat "$PAYLOAD/release-id")" = "$RELEASE" ] || die 'bundle is for another release'
  verify_manifest "$PAYLOAD" "$PAYLOAD/bundle.sha256" || die 'bundle payload verification failed'
+ verify_park_payload "$PAYLOAD/boot" || die 'invalid CPU1 park payload; USB unchanged'
  TOOLS=$PAYLOAD/tools
  tool() { binary=$1; shift; "$TOOLS/lib/ld-musl-aarch64.so.1" --library-path "$TOOLS/lib" "$TOOLS/bin/$binary" "$@"; }
  tool sfdisk --version
  tool mke2fs -V
  # Validate per-device stock inputs and construct a local DTB before erasing USB.
  check_stock_host
+ if [ "$SMP" = 1 ]; then
+  check_stock_park_layout "$PAYLOAD/boot" || die 'unsupported stock CPU1 park module layout; USB unchanged'
+ fi
  if [ "$WOE_TX" = 1 ]; then
   [ -f "$PAYLOAD/woe-tx" ] && [ ! -L "$PAYLOAD/woe-tx" ] && [ "$(cat "$PAYLOAD/woe-tx")" = "$WOE_MARKER" ] &&
    [ "$(awk '$2=="woe-tx" {print $1}' "$PAYLOAD/bundle.sha256")" = "$(hash_file "$PAYLOAD/woe-tx")" ] ||
@@ -491,7 +519,16 @@ if [ -n "$AUTO_PIN" ]; then
  [ "$(manifest_pin "$STAGE/boot.sha256" "$STAGE/device.sha256")" = "$boot_pin" ] || die 'staged USB boot manifests changed'
 fi
 [ -x "$STAGE/kexec" ] && [ -x "$STAGE/pci-quiesce" ] || die 'loader-stage tools are not executable'
-CMDLINE="console=ttyAMA0,115200n8 earlycon=sr7420ram,mmio,0xb52f0000 keep_bootcon loglevel=6 nosmp panic=15 sr7420_usb_serial=$ACTUAL_SERIAL"
+verify_park_payload "$STAGE" || die 'invalid staged CPU1 park payload'
+CMDLINE="console=ttyAMA0,115200n8 earlycon=sr7420ram,mmio,0xb52f0000 keep_bootcon loglevel=6 panic=15 sr7420_usb_serial=$ACTUAL_SERIAL"
+if [ "$SMP" = 1 ]; then
+ if [ "$LOAD_ONLY" = 0 ]; then
+  [ ! -e /sys/module/sr7420_cpu1_park ] || die 'CPU1 park module is already loaded'
+  check_stock_park_layout "$STAGE" || die 'unsupported stock CPU1 park module layout'
+ fi
+else
+ CMDLINE="$CMDLINE nosmp"
+fi
 "$STAGE/kexec" -c -l "$STAGE/Image" --dtb="$STAGE/board.dtb" --append="$CMDLINE"
 [ "$(cat /sys/kernel/kexec_loaded)" = 1 ] || die 'kexec did not load'
 KERNEL_LOADED_BY_US=1
@@ -520,6 +557,13 @@ sleep 2
 [ ! -e /sys/module/wifi_3_0 ] || die 'stock WLAN module still active'
 "$STAGE/pci-quiesce" --quiesce "$STAGE/pci-before.bin" >"$STAGE/pci-quiesce.log"
 [ "$(grep -c 'bus_master=0 msi_enable=0 verified=1' "$STAGE/pci-quiesce.log")" = 2 ] || die 'PCIe quiesce verification failed'
+# Park stock CPU1 in the OEM SRAM spin loop; the SMP USB kernel brings it up from there.
+if [ "$SMP" = 1 ]; then
+ insmod "$STAGE/$PARK_MODULE" || die 'CPU1 park module failed to load; stock recovery guard is active'
+ PARK_LOADED_BY_US=1
+ [ "$(cat /sys/module/sr7420_cpu1_park/initstate 2>/dev/null)" = live ] ||
+  die 'CPU1 park module did not arm; stock recovery guard is active'
+fi
 sync
 log 'switching from the stock kernel to the USB-root system'
 "$STAGE/kexec" -c -e

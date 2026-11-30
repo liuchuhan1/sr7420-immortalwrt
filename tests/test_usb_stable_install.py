@@ -139,6 +139,7 @@ class USBStableInstall(unittest.TestCase):
             '/Plugin/apps/.sr7420-usb-dlspeed': './autostart',
             '/proc/device-tree/compatible': './proc/device-tree/compatible',
             '/proc/mounts': './proc/mounts', '__WOE_TX__': '0',
+            '__SMP__': '0', '__PARK_SHA256__': '0', '__STOCK_LAYOUT_SHA256__': '0',
             '/var/sr7420-usb-work.': './var/sr7420-usb-work.',
             '$WORK/boot': './boot', '$WORK/root': './root',
             '-b "/dev/$name"': '-f "./dev/$name"',
@@ -182,6 +183,26 @@ class USBStableInstall(unittest.TestCase):
             target = 'etc/sr7420-policy.sha256' if name == 'policy.sha256' else name
             self.assertEqual((self.work / 'root' / target).read_bytes(), data)
         self.assertIn('previous USB boot was not confirmed ready', self.run_installer(('boot',), expected=1))
+
+    def test_smp_verification_requires_both_pinned_boot_manifest_entries(self):
+        module = b'synthetic CPU1 park module'
+        checker = b'#!/bin/sh\nexit 77\n'
+        self.write('boot/sr7420_cpu1_park.ko', module)
+        self.write('boot/stock-module-layout', checker)
+        (self.work / 'boot/stock-module-layout').chmod(0o755)
+        installer = self.work / 'sr7420-usb.sh'
+        script = installer.read_text().replace('SMP=0', 'SMP=1')
+        script = script.replace('PARK_SHA=0', 'PARK_SHA=' + hashlib.sha256(module).hexdigest())
+        script = script.replace('LAYOUT_SHA=0', 'LAYOUT_SHA=' + hashlib.sha256(checker).hexdigest())
+        installer.write_text(script, newline='\n')
+        members = ['Image', 'kexec', 'pci-quiesce', 'stock-module-layout']
+        self.manifest('boot', 'boot/boot.sha256', members)
+        self.run_installer(('verify',), expected=1)
+        self.manifest('boot', 'boot/boot.sha256', members + ['sr7420_cpu1_park.ko'])
+        self.run_installer(('verify',))
+        self.write('boot/sr7420_cpu1_park.ko', b'untrusted replacement')
+        self.manifest('boot', 'boot/boot.sha256', members + ['sr7420_cpu1_park.ko'])
+        self.run_installer(('verify',), expected=1)
 
     def test_repeat_preserves_only_confirmation_bound_to_current_identity(self):
         self.run_installer()

@@ -25,7 +25,7 @@ case " ${*} " in *' --erase-single-usb '*)
  [ "$CMD" = install ] || die '--erase-single-usb is only valid for install'
  AUTO=1; shift
  for option in "$@"; do
-  case "$option" in --boot) :;; *) die "single-USB mode accepts only --boot; use explicit installer options otherwise";; esac
+  case "$option" in --boot|--persistent) :;; *) die 'single-USB mode accepts only --boot and --persistent; use explicit installer options otherwise';; esac
  done;; esac
 [ "$(id -u)" = 0 ] || die 'run from an authorized stock root shell'
 MODEL=$(tr -d '\000\r\n' </proc/device-tree/model)

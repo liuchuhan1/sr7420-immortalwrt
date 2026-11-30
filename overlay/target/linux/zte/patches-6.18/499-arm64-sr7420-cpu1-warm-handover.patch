@@ -1,0 +1,295 @@
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -356,6 +356,37 @@
+ 	 * be used where CPUs are brought online dynamically by the kernel.
+ 	 */
+ SYM_FUNC_START(secondary_entry)
++#ifdef CONFIG_SR7420_WARM_HANDOVER
++	/*
++	 * SR7420/ZX279133 warm handover: CPU1 enters directly from the OEM
++	 * U-Boot Non-Secure EL1 SRAM spin loop (0x00210fc8) with MMU and
++	 * caches off. Clean & invalidate CPU1 private L1 D-cache (Level 0)
++	 * only, plus local I-cache and TLB, without touching shared L2.
++	 */
++	msr	csselr_el1, xzr
++	isb
++	mrs	x0, ccsidr_el1
++	and	x1, x0, #7
++	add	x1, x1, #4			// line_shift
++	ubfx	x2, x0, #3, #10			// max_way
++	ubfx	x3, x0, #13, #15		// max_set
++	clz	w4, w2				// way_shift
++	mov	x5, x3				// set = max_set
++1:	mov	x6, x2				// way = max_way
++2:	lsl	x7, x6, x4
++	lsl	x8, x5, x1
++	orr	x7, x7, x8
++	dc	cisw, x7
++	subs	x6, x6, #1
++	b.ge	2b
++	subs	x5, x5, #1
++	b.ge	1b
++	dsb	sy
++	ic	iallu
++	tlbi	vmalle1
++	dsb	sy
++	isb
++#endif
+ 	mov	x0, xzr
+ 	bl	init_kernel_el			// w0=cpu_boot_mode
+ 	b	secondary_startup
+--- a/arch/arm64/kernel/psci.c
++++ b/arch/arm64/kernel/psci.c
+@@ -21,6 +21,35 @@
+ #include <asm/errno.h>
+ #include <asm/smp_plat.h>
+ 
++#ifdef CONFIG_SR7420_WARM_HANDOVER
++#include <linux/atomic.h>
++#include <linux/io.h>
++#include <asm/kexec.h>
++#include <asm/mmu_context.h>
++
++#define SR7420_SRAM_MBOX_PHYS   0x00204000ULL
++#define SR7420_SRAM_MBOX_SIZE   0x1000UL
++#define SR7420_SRAM_PSCI_PHYS   0x00210000ULL
++#define SR7420_SRAM_PSCI_SIZE   0x2000UL
++#define SR7420_SRAM_SPIN_OFFSET 0x0fc8UL
++#define SR7420_SRAM_SPIN_PHYS   (SR7420_SRAM_PSCI_PHYS + SR7420_SRAM_SPIN_OFFSET)
++
++static const u32 sr7420_expected_sram_spin[6] = {
++	0xd53800a0U, /* mrs   x0, mpidr_el1 */
++	0xd37d1c00U, /* ubfiz x0, x0, #3, #8 */
++	0x91481000U, /* add   x0, x0, #0x204, lsl #12 */
++	0xf9400001U, /* ldr   x1, [x0] */
++	0xb4ffffe1U, /* cbz   x1, #0x210fd4 */
++	0xd61f0020U, /* br    x1 */
++};
++
++static void __iomem *sr7420_sram_mbox;
++static bool sr7420_sram_park_ready;
++static bool sr7420_is_zx279133;
++static atomic_t sr7420_cpu1_park_seq ____cacheline_aligned = ATOMIC_INIT(0);
++static int sr7420_cpu1_acked_seq;
++#endif
++
+ static int __init cpu_psci_cpu_init(unsigned int cpu)
+ {
+ 	return 0;
+@@ -33,6 +62,46 @@
+ 		return -ENODEV;
+ 	}
+ 
++#ifdef CONFIG_SR7420_WARM_HANDOVER
++	if (cpu != 0 && of_machine_is_compatible("zte,zx279133")) {
++		sr7420_is_zx279133 = true;
++		if (!sr7420_sram_park_ready) {
++			void __iomem *sram_psci;
++			bool match = true;
++			int i;
++
++			sr7420_sram_mbox = ioremap(SR7420_SRAM_MBOX_PHYS,
++						   SR7420_SRAM_MBOX_SIZE);
++			sram_psci = ioremap(SR7420_SRAM_PSCI_PHYS,
++					    SR7420_SRAM_PSCI_SIZE);
++			if (sr7420_sram_mbox && sram_psci) {
++				for (i = 0; i < 6; i++) {
++					u32 insn = readl(sram_psci +
++							 SR7420_SRAM_SPIN_OFFSET +
++							 i * 4);
++					if (insn != sr7420_expected_sram_spin[i]) {
++						pr_warn("SR7420 SRAM spin mismatch[%d]=0x%08x\n",
++							i, insn);
++						match = false;
++						break;
++					}
++				}
++				if (match) {
++					sr7420_sram_park_ready = true;
++					pr_info("SR7420 CPU1 SRAM park armed (spin=0x%llx)\n",
++						SR7420_SRAM_SPIN_PHYS);
++				}
++			}
++			if (sram_psci)
++				iounmap(sram_psci);
++			if (!sr7420_sram_park_ready && sr7420_sram_mbox) {
++				iounmap(sr7420_sram_mbox);
++				sr7420_sram_mbox = NULL;
++			}
++		}
++	}
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -67,6 +136,91 @@
+ 
+ static void cpu_psci_cpu_die(unsigned int cpu)
+ {
++#ifdef CONFIG_SR7420_WARM_HANDOVER
++	if (sr7420_is_zx279133 && (cpu_logical_map(cpu) & 0xff) != 0) {
++		if (sr7420_sram_park_ready && sr7420_sram_mbox) {
++			phys_addr_t pa_restart = __pa_symbol(cpu_soft_restart);
++			void __iomem *mbox = sr7420_sram_mbox +
++					     ((cpu_logical_map(cpu) & 0xff) * 8);
++
++			/* Mask DAIF, GICv3 Group1 CPU interface, and arch timers. */
++			asm volatile(
++				"msr daifset, #0xf\n\t"
++				"msr S3_0_C12_C12_7, xzr\n\t"
++				"msr cntv_ctl_el0, xzr\n\t"
++				"msr cntp_ctl_el0, xzr\n\t"
++				"isb\n\t"
++				::: "memory"
++			);
++
++			/* Clear CPU1 SRAM mailbox and verify read-back. */
++			writeq(0ULL, mbox);
++			dsb(sy);
++			while (readq(mbox) != 0ULL) {
++				writeq(0ULL, mbox);
++				dsb(sy);
++			}
++
++			/* Notify CPU0 and push counter out of L1 before flush. */
++			atomic_inc(&sr7420_cpu1_park_seq);
++			asm volatile("dc civac, %0\n\tdsb sy"
++				     :: "r"(&sr7420_cpu1_park_seq) : "memory");
++
++			/* Install flat identity map for cpu_soft_restart. */
++			cpu_install_idmap();
++
++			/*
++			 * Register-only exit: clean & invalidate private L1
++			 * D-cache (Level 0) only, flush I-cache, then jump to
++			 * pa(cpu_soft_restart)(0, 0x00210fc8, 0, 0, 0).
++			 */
++			{
++				register u64 r_restart asm("x19") = (u64)pa_restart;
++
++				asm volatile(
++					"msr csselr_el1, xzr\n\t"
++					"isb\n\t"
++					"mrs x9, ccsidr_el1\n\t"
++					"and x10, x9, #7\n\t"
++					"add x10, x10, #4\n\t"
++					"ubfx x11, x9, #3, #10\n\t"
++					"ubfx x12, x9, #13, #15\n\t"
++					"clz w13, w11\n\t"
++					"mov x14, x12\n\t"
++					"1:\n\t"
++					"mov x15, x11\n\t"
++					"2:\n\t"
++					"lsl x16, x15, x13\n\t"
++					"lsl x17, x14, x10\n\t"
++					"orr x16, x16, x17\n\t"
++					"dc cisw, x16\n\t"
++					"subs x15, x15, #1\n\t"
++					"b.ge 2b\n\t"
++					"subs x14, x14, #1\n\t"
++					"b.ge 1b\n\t"
++					"dsb sy\n\t"
++					"ic iallu\n\t"
++					"dsb sy\n\t"
++					"isb\n\t"
++					"mov x0, xzr\n\t"
++					"mov x1, #0x0fc8\n\t"
++					"movk x1, #0x21, lsl #16\n\t"
++					"mov x2, xzr\n\t"
++					"mov x3, xzr\n\t"
++					"mov x4, xzr\n\t"
++					"br x19\n\t"
++					:
++					: "r"(r_restart)
++					: "x0", "x1", "x2", "x3", "x4",
++					  "x9", "x10", "x11", "x12", "x13",
++					  "x14", "x15", "x16", "x17", "memory"
++				);
++			}
++		}
++		for (;;)
++			wfi();
++	}
++#endif
+ 	/*
+ 	 * There are no known implementations of PSCI actually using the
+ 	 * power state field, pass a sensible default for now.
+@@ -82,6 +236,29 @@
+ 	int err;
+ 	unsigned long start, end;
+ 
++#ifdef CONFIG_SR7420_WARM_HANDOVER
++	if (sr7420_sram_park_ready && (cpu_logical_map(cpu) & 0xff) != 0) {
++		start = jiffies;
++		end = start + msecs_to_jiffies(100);
++		do {
++			int seq = atomic_read_acquire(&sr7420_cpu1_park_seq);
++
++			if (seq != sr7420_cpu1_acked_seq) {
++				usleep_range(2000, 3000);
++				sr7420_cpu1_acked_seq = seq;
++				pr_info("CPU%d parked in SRAM 0x%llx (polled %d ms)\n",
++					cpu, SR7420_SRAM_SPIN_PHYS,
++					jiffies_to_msecs(jiffies - start));
++				return 0;
++			}
++			usleep_range(100, 1000);
++		} while (time_before(jiffies, end));
++
++		pr_warn("CPU%d timed out waiting for SR7420 SRAM park\n", cpu);
++		return -ETIMEDOUT;
++	}
++#endif
++
+ 	if (!psci_ops.affinity_info)
+ 		return 0;
+ 	/*
+--- a/drivers/tty/serial/earlycon.c
++++ b/drivers/tty/serial/earlycon.c
+@@ -357,26 +357,33 @@
+ #define SR7420_RAMLOG_BASE 0xb52f0000UL
+ #define SR7420_RAMLOG_HEADER 64U
+ #define SR7420_RAMLOG_CAPACITY (4096U - SR7420_RAMLOG_HEADER)
++static DEFINE_RAW_SPINLOCK(sr7420_ramlog_lock);
++
+ static void sr7420_ramlog_write(struct console *con, const char *s,
+                                unsigned int count)
+ {
+         struct earlycon_device *dev = con->data;
+         void __iomem *base = dev->port.membase;
+-        u32 pos = readl(base + 16);
+-        u32 total = readl(base + 20);
++        unsigned long flags;
++        u32 pos;
++        u32 total;
+         unsigned int i;
+ 
+-        if (pos >= SR7420_RAMLOG_CAPACITY)
+-                return;
+-        for (i = 0; i < count; i++) {
+-                writeb(s[i], base + SR7420_RAMLOG_HEADER + pos);
+-                if (++pos == SR7420_RAMLOG_CAPACITY)
+-                        pos = 0;
++        raw_spin_lock_irqsave(&sr7420_ramlog_lock, flags);
++        pos = readl(base + 16);
++        total = readl(base + 20);
++        if (pos < SR7420_RAMLOG_CAPACITY) {
++                for (i = 0; i < count; i++) {
++                        writeb(s[i], base + SR7420_RAMLOG_HEADER + pos);
++                        if (++pos == SR7420_RAMLOG_CAPACITY)
++                                pos = 0;
++                }
++                wmb();
++                writel(pos, base + 16);
++                writel(total + count, base + 20);
++                wmb();
+         }
+-        wmb();
+-        writel(pos, base + 16);
+-        writel(total + count, base + 20);
+-        wmb();
++        raw_spin_unlock_irqrestore(&sr7420_ramlog_lock, flags);
+ }
+ 
+ static int __init sr7420_ramlog_setup(struct earlycon_device *dev,

@@ -67,6 +67,12 @@ python3 tools/build_kexec.py --source /path/to/kexec-tools-2.0.28 \
 
 两个 USB 包需要配套使用；离线包应放在启动脚本旁边。增强启动器的 `--autostart` 只支持明确核对过配置的原厂 `nativeC` 环境，详见 [单机自启](USB-STABLE.md#单机自启)。不要把这些 tar 包上传到原厂升级页。
 
+### WOE TX SMP USB 包
+
+完成 SMP 内核及全部所选 kmod 的同次构建，并用同次构建的签名公钥制作完整软件源。暂存独立的干净 rootfs，安装本次构建的 NPU、fnoffload、ath12k 软件包，并同步 `files/`。将 `--smp --tag usb44-woe-tx-smp-YYYYMMDD --stock-park /path/to/sr7420_cpu1_park.ko` 加到上述构建参数。`--bundle-url` 指向该 tag 下的离线包，`--kmod-index-url` 指向含完整内核 ABI 版本目录的签名 `packages.adb`。该模式生成同一 tag 的在线安装器和一键安装、启动脚本。
+
+SMP 模式使用已在原厂系统验证的 9,056 字节 CPU1 park 模块。构建检查模块及 `installer/src/cpu1-park/` 中对应源码、链接脚本的 SHA256。该模块只放入 USB 启动分区，由原厂启动器校验实际模块布局后正常加载。USB 根系统在安装时从本机原厂系统导入 WOE 微码，发布归档不携带该微码或设备校准数据。
+
 ## 发布前检查
 
 运行 `privacy_scan.py` 检查源码、展开的 rootfs、bootstrap CPIO 和发布包。扫描 APK 时必须指定构建机的可信 host `apk`，例如 `--apk-tool /path/to/immortalwrt/staging_dir/host/bin/apk`；未解包的 APK 会直接判定不通过。签名验证、模块 ABI 核对与隐私检查均须分别通过。

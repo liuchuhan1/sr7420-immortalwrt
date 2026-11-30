@@ -392,7 +392,8 @@ define KernelPackage/ath12k
   DEPENDS+= @PCI_SUPPORT +kmod-ath +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT \
   +kmod-crypto-michael-mic +kmod-qrtr-mhi \
   +kmod-qcom-qmi-helpers +@DRIVER_11BE_SUPPORT \
-  +ATH12K_THERMAL:kmod-hwmon-core +ATH12K_THERMAL:kmod-thermal
+  +ATH12K_THERMAL:kmod-hwmon-core +ATH12K_THERMAL:kmod-thermal \
+  +TARGET_zte_zx279133:kmod-zte-npu
   FILES:=$(PKG_BUILD_DIR)/drivers/net/wireless/ath/ath12k/ath12k.ko
   # SR7420 binds the paired radios in its board startup service.
   AUTOLOAD:=$(if $(CONFIG_TARGET_zte_zx279133_DEVICE_zte_zxslc-sr7420),,$(call AutoProbe,ath12k))

@@ -10,6 +10,7 @@ import struct
 import tarfile
 from pathlib import Path, PurePosixPath
 
+from build_usb_bundle import render_installer
 from stable_payload import autostart_payload, stable_payload
 from usb_artifacts import sha256
 
@@ -70,11 +71,7 @@ def build(original, output, *, dlspeed_tar_check=None):
             name = posixpath.normpath(posixpath.join(posixpath.dirname(name), info.linkname))
         raise ValueError(f'Cannot resolve archive file: {name}')
 
-    template = (repo / 'installer/sr7420-usb.sh.in').read_text(encoding='utf-8')
-    script = (template.replace('__BUNDLE_URL__', BUNDLE_URL).replace('__BUNDLE_SHA256__', BUNDLE_SHA)
-              .replace('__WOE_TX__', '0').encode('utf-8'))
-    if b'__BUNDLE_' in script or b'__WOE_TX__' in script:
-        raise ValueError('Unsubstituted bundle field')
+    script = render_installer(repo, BUNDLE_URL, BUNDLE_SHA).encode('utf-8')
     put('sr7420-usb.sh', script, 0o755)
     for name in ('sr7420-usb-autostart.sh', 'sr7420-usb-disable.sh'):
         put(name, (repo / 'installer' / name).read_bytes(), 0o755)

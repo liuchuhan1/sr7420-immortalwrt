@@ -8,10 +8,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from build_usb_bundle import REPOSITORY, configure_woe_autoload, render_installer, write_online_launchers
 from stable_payload import autostart_payload, stable_payload
 from usb_artifacts import archive_tree, manifest_tree, sha256, write
 
-REPOSITORY = 'https://github.com/liuchuhan1/sr7420-immortalwrt'
 KERNEL = '6.18.60'
 ABI = '2b497291254683b6ce56b38338fafb7e'
 BASE_OFFLINE = '0936aaac1e8b3762dda9a4114feb0f17d7b1e81017ec20d2d4cb5d6961460e71'
@@ -32,13 +32,6 @@ def unpack(archive, root):
     run(['tar', '-xzf', archive, '--no-same-owner', '-C', root])
 
 
-def replace_once(text, pattern, replacement):
-    result, count = re.subn(pattern, lambda match: replacement, text, flags=re.M)
-    if count != 1:
-        raise ValueError(f'Expected one match for {pattern!r}, found {count}')
-    return result
-
-
 def package_root(args, repo, payload, root, release_url):
     apk = args.topdir / 'staging_dir/host/bin/apk'
     unpack(payload / 'rootfs.tar.gz', root)
@@ -55,10 +48,7 @@ def package_root(args, repo, payload, root, release_url):
     for name, module in MODULES:
         run([apk, '--root', root, '--no-network', 'info', '-e', name])
         assert (root / 'lib/modules' / KERNEL / module).is_file(), module
-    autoload = root / 'etc/modules.d/30-zte-npu'
-    source = autoload.read_text(encoding='utf-8')
-    assert 'sr7420_woe_tx_en=' not in source
-    write(autoload, replace_once(source, r'^npu(?:\s+[^\n]*)?$', 'npu vlan_offload=1 sr7420_woe_tx_en=1'))
+    configure_woe_autoload(root)
     write(root / 'etc/apk/repositories.d/sr7420-woe-tx.list', release_url + '/packages.adb\n')
     for name in ('sr7420-radio-start', 'sr7420-boot-guard'):
         target = root / 'usr/sbin' / name
@@ -86,11 +76,7 @@ def compile_tar_check(args, repo, launcher):
 
 
 def package_launcher(args, repo, launcher, output, release_url, bundle):
-    installer = (repo / 'installer/sr7420-usb.sh.in').read_text(encoding='utf-8')
-    for token, value in {'__BUNDLE_URL__': release_url + '/' + bundle.name,
-                         '__BUNDLE_SHA256__': sha256(bundle), '__WOE_TX__': '1'}.items():
-        assert token in installer, token
-        installer = installer.replace(token, value)
+    installer = render_installer(repo, release_url + '/' + bundle.name, sha256(bundle), woe_tx=True)
     for destination in (output / 'sr7420-usb.sh', launcher / 'sr7420-usb.sh'):
         write(destination, installer, 0o755)
     compile_tar_check(args, repo, launcher)
@@ -106,19 +92,7 @@ def package_launcher(args, repo, launcher, output, release_url, bundle):
     manifest_tree(launcher, launcher / 'launcher.sha256')
     archive = output / 'sr7420-usb44-launcher.tar.gz'
     archive_tree(launcher, archive)
-    online = (repo / 'installer/sr7420-install-online.sh').read_text(encoding='utf-8')
-    for name, value in {'BASE': release_url, 'LAUNCHER_SHA': sha256(archive),
-                        'INSTALLER_SHA': sha256(launcher / 'sr7420-usb.sh'),
-                        'SHA_TOOL_SHA': sha256(launcher / 'sha256')}.items():
-        online = replace_once(online, '^' + name + '=.*$', name + '=' + value)
-    assert 'uname -r' not in online, 'Online bootstrap must use stock capabilities'
-    online = online.replace('immutable USB44 r2 release', 'WOE TX USB release')
-    online = online.replace('pinned r2 launcher', 'pinned WOE TX launcher')
-    write(output / 'sr7420-install-online.sh', online, 0o755)
-    for operation in ('install', 'boot'):
-        argv = 'install --erase-single-usb --persistent' if operation == 'install' else 'boot'
-        wrapper = online.replace('#!/bin/sh\n', f'#!/bin/sh\nset -- {argv} "$@"\n', 1)
-        write(output / f'sr7420-usb-one-click-{operation}.sh', wrapper, 0o755)
+    write_online_launchers(repo, output, launcher, archive, release_url, 'WOE TX')
     return archive
 
 
