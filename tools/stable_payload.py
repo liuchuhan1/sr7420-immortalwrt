@@ -3,7 +3,7 @@ import hashlib
 
 
 POLICY_FILES = ('etc/init.d/sr7420-usb-policy', 'usr/sbin/sr7420-usb-policy')
-AUTOSTART_FILES = ('guest-config.sh', 'guest.sh', 'host.sh', 'manage.sh')
+AUTOSTART_FILES = ('dlspeed-hook.sh', 'dlspeed-manage.sh', 'guest-config.sh', 'host.sh', 'manage.sh')
 
 
 def _payload(directory, files, manifest_name):

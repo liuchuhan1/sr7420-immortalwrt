@@ -1,0 +1,695 @@
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -30,6 +30,10 @@
+ 
+ static int sr7420_mem_mode = -1;
+ module_param_named(sr7420_mem_mode, sr7420_mem_mode, int, 0444);
++
++bool ath12k_sr7420_woe_tx_en;
++module_param_named(sr7420_woe_tx_en, ath12k_sr7420_woe_tx_en, bool, 0444);
++MODULE_PARM_DESC(sr7420_woe_tx_en, "Enable SR7420 5 GHz WOE TX-only offload (default 0)");
+ 
+ unsigned int ath12k_debug_mask;
+ module_param_named(debug_mask, ath12k_debug_mask, uint, 0644);
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -307,6 +307,8 @@
+ 	bool enable_offload;
+ };
+ 
++extern bool ath12k_sr7420_woe_tx_en;
++
+ struct ath12k_link_vif {
+ 	u32 vdev_id;
+ 	u32 beacon_interval;
+@@ -320,6 +322,8 @@
+ 	struct ath12k *ar;
+ 
+ 	int bank_id;
++	int sr7420_woe_bank_id;
++	bool sr7420_woe_vap_registered;
+ 	u8 vdev_id_check_en;
+ 	bool beacon_prot;
+ 
+@@ -1055,6 +1059,25 @@
+ 	struct ath12k_htc htc;
+ 
+ 	struct ath12k_dp dp;
++
++	/* Stage B: SR7420 5 GHz WOE TX-only offload (default OFF). */
++	bool sr7420_woe_tx_eligible;
++	bool sr7420_woe_tx_active;
++	u32 sr7420_woe_doorbell_paddr;
++	dma_addr_t sr7420_woe_tcl_paddr;
++	void __iomem *sr7420_woe_tcl_vaddr;
++	u32 sr7420_woe_tcl_entries;
++	dma_addr_t sr7420_woe_tcl_tp_paddr;
++	struct {
++		u64 wbm128_irq_polls;
++		u64 wbm128_tqm_msdu;
++		u64 wbm128_freed;
++		u64 wbm128_other;
++		u64 wbm128_err_desc;
++		u64 wbm128_bad_hi;
++		u64 wbm128_cc_done_unexpected;
++		u64 wbm128_bad_geometry;
++	} sr7420_woe_stats;
+ 
+ 	void __iomem *mem;
+ 	unsigned long mem_len;
+--- a/drivers/net/wireless/ath/ath12k/debugfs.c
++++ b/drivers/net/wireless/ath/ath12k/debugfs.c
+@@ -1155,6 +1155,26 @@
+ 
+ 	len += scnprintf(buf + len, size - len, "\n");
+ 
++	if (ab->sr7420_woe_tx_eligible || ab->sr7420_woe_tx_active) {
++		len += scnprintf(buf + len, size - len,
++				 "\nSR7420 WOE TX: eligible=%u active=%u db=0x%08x tcl=%pad(%u) tp=%pad\n"
++				 "wbm128: polls=%llu tqm_msdu=%llu freed=%llu other=%llu err=%llu bad_hi=%llu cc_done=%llu bad_geom=%llu\n",
++				 ab->sr7420_woe_tx_eligible ? 1 : 0,
++				 ab->sr7420_woe_tx_active ? 1 : 0,
++				 ab->sr7420_woe_doorbell_paddr,
++				 &ab->sr7420_woe_tcl_paddr,
++				 ab->sr7420_woe_tcl_entries,
++				 &ab->sr7420_woe_tcl_tp_paddr,
++				 ab->sr7420_woe_stats.wbm128_irq_polls,
++				 ab->sr7420_woe_stats.wbm128_tqm_msdu,
++				 ab->sr7420_woe_stats.wbm128_freed,
++				 ab->sr7420_woe_stats.wbm128_other,
++				 ab->sr7420_woe_stats.wbm128_err_desc,
++				 ab->sr7420_woe_stats.wbm128_bad_hi,
++				 ab->sr7420_woe_stats.wbm128_cc_done_unexpected,
++				 ab->sr7420_woe_stats.wbm128_bad_geometry);
++	}
++
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		ar = ath12k_mac_get_ar_by_pdev_id(ab, DP_SW2HW_MACID(i));
+ 		if (ar) {
+--- a/drivers/net/wireless/ath/ath12k/dp.c
++++ b/drivers/net/wireless/ath/ath12k/dp.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <crypto/hash.h>
++#include <linux/sr7420_woe_tx.h>
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "hal_tx.h"
+@@ -111,6 +112,16 @@
+ 
+ void ath12k_dp_srng_cleanup(struct ath12k_base *ab, struct dp_srng *ring)
+ {
++	if (ring->sr7420_external) {
++		ring->vaddr_unaligned = NULL;
++		ring->vaddr = NULL;
++		ring->paddr_unaligned = 0;
++		ring->paddr = 0;
++		ring->size = 0;
++		ring->sr7420_external = false;
++		return;
++	}
++
+ 	if (!ring->vaddr_unaligned)
+ 		return;
+ 
+@@ -249,23 +260,44 @@
+ 	if (max_entries < 0 || entry_sz < 0)
+ 		return -EINVAL;
+ 
+-	if (num_entries > max_entries)
+-		num_entries = max_entries;
+-
+-	ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
+-	ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
+-						   &ring->paddr_unaligned,
+-						   GFP_KERNEL);
+-	if (!ring->vaddr_unaligned)
+-		return -ENOMEM;
+-
+-	ring->vaddr = PTR_ALIGN(ring->vaddr_unaligned, HAL_RING_BASE_ALIGN);
+-	ring->paddr = ring->paddr_unaligned + ((unsigned long)ring->vaddr -
+-		      (unsigned long)ring->vaddr_unaligned);
+-
+-	params.ring_base_vaddr = ring->vaddr;
+-	params.ring_base_paddr = ring->paddr;
+-	params.num_entries = num_entries;
++	if (type == HAL_TCL_DATA && ring_num == 0 && ab->sr7420_woe_tx_active) {
++		num_entries = ab->sr7420_woe_tcl_entries;
++		if (num_entries > max_entries) {
++			ath12k_err(ab, "SR7420 WOE TCL ring entries %d > max %d\n",
++				   num_entries, max_entries);
++			return -EINVAL;
++		}
++		ring->sr7420_external = true;
++		ring->size = num_entries * entry_sz;
++		ring->vaddr_unaligned = NULL;
++		ring->paddr_unaligned = 0;
++		ring->vaddr = (__force u32 *)ab->sr7420_woe_tcl_vaddr;
++		ring->paddr = ab->sr7420_woe_tcl_paddr;
++		params.ring_base_vaddr = ring->vaddr;
++		params.ring_base_paddr = ring->paddr;
++		params.num_entries = num_entries;
++		params.sr7420_ext_tp_paddr = ab->sr7420_woe_tcl_tp_paddr;
++		params.sr7420_ext_ring = true;
++	} else {
++		if (num_entries > max_entries)
++			num_entries = max_entries;
++
++		ring->sr7420_external = false;
++		ring->size = (num_entries * entry_sz) + HAL_RING_BASE_ALIGN - 1;
++		ring->vaddr_unaligned = dma_alloc_coherent(ab->dev, ring->size,
++							   &ring->paddr_unaligned,
++							   GFP_KERNEL);
++		if (!ring->vaddr_unaligned)
++			return -ENOMEM;
++
++		ring->vaddr = PTR_ALIGN(ring->vaddr_unaligned, HAL_RING_BASE_ALIGN);
++		ring->paddr = ring->paddr_unaligned + ((unsigned long)ring->vaddr -
++			      (unsigned long)ring->vaddr_unaligned);
++
++		params.ring_base_vaddr = ring->vaddr;
++		params.ring_base_paddr = ring->paddr;
++		params.num_entries = num_entries;
++	}
+ 	ath12k_dp_srng_msi_setup(ab, &params, type, ring_num + mac_id);
+ 
+ 	switch (type) {
+@@ -433,6 +465,58 @@
+ 	return bank_id;
+ }
+ 
++int ath12k_dp_tx_get_woe_bank_profile(struct ath12k_base *ab,
++				      struct ath12k_link_vif *arvif)
++{
++	struct ath12k_dp *dp = &ab->dp;
++	int bank_id = DP_INVALID_BANK_ID;
++	bool configure_register = false;
++	u32 bank_config = 0;
++	int i;
++
++	/* WOE TX delivers Ethernet II frames with AP ADDRX lookup + vdev_id check. */
++	bank_config |= u32_encode_bits(HAL_TCL_ENCAP_TYPE_ETHERNET,
++				       HAL_TX_BANK_CONFIG_ENCAP_TYPE);
++	bank_config |= u32_encode_bits(0, HAL_TX_BANK_CONFIG_SRC_BUFFER_SWAP) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_LINK_META_SWAP) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_EPD) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_INDEX_LOOKUP_EN) |
++		       u32_encode_bits(1, HAL_TX_BANK_CONFIG_ADDRX_EN) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_ADDRY_EN) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_MESH_EN) |
++		       u32_encode_bits(1, HAL_TX_BANK_CONFIG_VDEV_ID_CHECK_EN) |
++		       u32_encode_bits(0, HAL_TX_BANK_CONFIG_DSCP_TIP_MAP_ID);
++
++	spin_lock_bh(&dp->tx_bank_lock);
++	for (i = 0; i < dp->num_bank_profiles; i++) {
++		if (dp->bank_profiles[i].is_configured &&
++		    dp->bank_profiles[i].bank_config == bank_config) {
++			bank_id = i;
++			goto inc_ref;
++		}
++		if ((!dp->bank_profiles[i].is_configured ||
++		     !dp->bank_profiles[i].num_users) &&
++		    bank_id == DP_INVALID_BANK_ID)
++			bank_id = i;
++	}
++	if (bank_id == DP_INVALID_BANK_ID) {
++		spin_unlock_bh(&dp->tx_bank_lock);
++		ath12k_err(ab, "SR7420 WOE TX: unable to allocate Ethernet TX bank\n");
++		return bank_id;
++	}
++	dp->bank_profiles[bank_id].is_configured = true;
++	dp->bank_profiles[bank_id].bank_config = bank_config;
++	configure_register = true;
++inc_ref:
++	dp->bank_profiles[bank_id].num_users++;
++	spin_unlock_bh(&dp->tx_bank_lock);
++
++	if (configure_register)
++		ath12k_hal_tx_configure_bank_register(ab, bank_config, bank_id);
++
++	return bank_id;
++}
++
+ void ath12k_dp_tx_put_bank_profile(struct ath12k_dp *dp, u8 bank_id)
+ {
+ 	spin_lock_bh(&dp->tx_bank_lock);
+@@ -503,6 +587,35 @@
+ 		ath12k_warn(ab, "failed to set up wbm2sw_release ring :%d\n",
+ 			    ret);
+ 		goto err;
++	}
++
++	if (ab->sr7420_woe_tx_eligible && sr7420_woe_tx_enabled()) {
++		struct sr7420_woe_tx_radio_cfg wcfg = {
++			.port_id = SR7420_WOE_TX_PORT_5G,
++			.pcie_slot_id = SR7420_WOE_TX_PCIE_SLOT_5G,
++			.tcl_hp_doorbell_paddr = ab->sr7420_woe_doorbell_paddr,
++			.tcl_ring_entries = SR7420_WOE_TX_TCL_RING_ENTRIES,
++		};
++		struct sr7420_woe_tx_ring_info rinfo = {};
++
++		ret = sr7420_woe_tx_register_radio(&wcfg, &rinfo);
++		if (!ret) {
++			ab->sr7420_woe_tcl_paddr = rinfo.tcl_ring_paddr;
++			ab->sr7420_woe_tcl_vaddr = rinfo.tcl_ring_vaddr;
++			ab->sr7420_woe_tcl_entries = rinfo.tcl_ring_entries;
++			ab->sr7420_woe_tcl_tp_paddr = rinfo.tcl_tp_paddr;
++			ab->sr7420_woe_tx_active = true;
++			ath12k_info(ab,
++				    "SR7420 5 GHz WOE TX-only active: TCL24=%pad(%u) TP=%pad DB=%#x\n",
++				    &ab->sr7420_woe_tcl_paddr,
++				    ab->sr7420_woe_tcl_entries,
++				    &ab->sr7420_woe_tcl_tp_paddr,
++				    ab->sr7420_woe_doorbell_paddr);
++		} else {
++			ath12k_warn(ab,
++				    "SR7420 WOE TX register_radio failed (%d); falling back to SW TX\n",
++				    ret);
++		}
+ 	}
+ 
+ 	for (i = 0; i < ab->hw_params->max_tx_ring; i++) {
+@@ -590,6 +703,10 @@
+ 
+ err:
+ 	ath12k_dp_srng_common_cleanup(ab);
++	if (ab->sr7420_woe_tx_active) {
++		sr7420_woe_tx_unregister_radio(SR7420_WOE_TX_PORT_5G);
++		ab->sr7420_woe_tx_active = false;
++	}
+ 
+ 	return ret;
+ }
+@@ -1313,6 +1430,11 @@
+ 	ath12k_dp_cc_cleanup(ab);
+ 	ath12k_dp_reoq_lut_cleanup(ab);
+ 	ath12k_dp_deinit_bank_profiles(ab);
++	if (ab->sr7420_woe_tx_active) {
++		ath12k_dp_tx_completion_handler(ab, 0);
++		sr7420_woe_tx_unregister_radio(SR7420_WOE_TX_PORT_5G);
++		ab->sr7420_woe_tx_active = false;
++	}
+ 	ath12k_dp_srng_common_cleanup(ab);
+ 
+ 	ath12k_dp_rx_reo_cmd_list_cleanup(ab);
+@@ -1376,8 +1498,19 @@
+ 	val = ath12k_hif_read32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG);
+ 	val |= u32_encode_bits(1, HAL_WBM_SW_COOKIE_CONV_CFG_GLOBAL_EN) |
+ 	       ab->hw_params->hal_params->wbm2sw_cc_enable;
++	if (ab->sr7420_woe_tx_active)
++		val &= ~HAL_WBM_SW_COOKIE_CONV_CFG_WBM2SW0_EN;
+ 
+ 	ath12k_hif_write32(ab, wbm_base + HAL_WBM_SW_COOKIE_CONVERT_CFG, val);
++
++	if (ab->sr7420_woe_tx_active) {
++		int wret = sr7420_woe_tx_activate_radio(SR7420_WOE_TX_PORT_5G);
++
++		if (wret)
++			ath12k_warn(ab,
++				    "SR7420 WOE TX activate_radio failed (%d); WOE HW left disarmed\n",
++				    wret);
++	}
+ }
+ 
+ static u32 ath12k_dp_cc_cookie_gen(u16 ppt_idx, u16 spt_idx)
+--- a/drivers/net/wireless/ath/ath12k/dp.h
++++ b/drivers/net/wireless/ath/ath12k/dp.h
+@@ -31,6 +31,7 @@
+ 	dma_addr_t paddr;
+ 	int size;
+ 	u32 ring_id;
++	bool sr7420_external;
+ };
+ 
+ struct dp_rxdma_mon_ring {
+@@ -1945,6 +1946,7 @@
+ 			   int budget);
+ int ath12k_dp_htt_connect(struct ath12k_dp *dp);
+ void ath12k_dp_vdev_tx_attach(struct ath12k *ar, struct ath12k_link_vif *arvif);
++int ath12k_dp_tx_get_woe_bank_profile(struct ath12k_base *ab, struct ath12k_link_vif *arvif);
+ void ath12k_dp_free(struct ath12k_base *ab);
+ int ath12k_dp_alloc(struct ath12k_base *ab);
+ void ath12k_dp_cc_config(struct ath12k_base *ab);
+--- a/drivers/net/wireless/ath/ath12k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath12k/dp_tx.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/sr7420_woe_tx.h>
+ #include "core.h"
+ #include "dp_tx.h"
+ #include "debug.h"
+@@ -264,10 +265,15 @@
+ 	 * TODO: Add throttling logic when all rings are full
+ 	 */
+ 	ring_selector = ab->hw_params->hw_ops->get_ring_selector(skb);
++	if (ab->sr7420_woe_tx_active && ab->hw_params->max_tx_ring > 1)
++		ring_map |= BIT(0);
+ 
+ tcl_ring_sel:
+ 	tcl_ring_retry = false;
+-	ti.ring_id = ring_selector % ab->hw_params->max_tx_ring;
++	if (ab->sr7420_woe_tx_active && ab->hw_params->max_tx_ring > 1)
++		ti.ring_id = 1 + (ring_selector % (ab->hw_params->max_tx_ring - 1));
++	else
++		ti.ring_id = ring_selector % ab->hw_params->max_tx_ring;
+ 
+ 	ring_map |= BIT(ti.ring_id);
+ 	ti.rbm_id = ab->hw_params->hal_ops->tcl_to_wbm_rbm_map[ti.ring_id].rbm_id;
+@@ -994,6 +1000,85 @@
+ 	}
+ }
+ 
++static void ath12k_sr7420_woe_tx_comp_handler(struct ath12k_base *ab)
++{
++	struct ath12k_dp *dp = &ab->dp;
++	int hal_ring_id = dp->tx_ring[0].tcl_comp_ring.ring_id;
++	struct hal_srng *status_ring = &ab->hal.srng_list[hal_ring_id];
++	struct hal_wbm_completion_ring_tx *tx_status;
++	u32 batch[64];
++	unsigned int n = 0;
++	unsigned int budget = DP_TX_COMP_RING_SIZE(ab);
++
++	if (hal_ring_id != HAL_SRNG_RING_ID_WBM2SW0_RELEASE ||
++	    !status_ring->initialized ||
++	    status_ring->entry_size != (sizeof(*tx_status) >> 2)) {
++		ab->sr7420_woe_stats.wbm128_bad_geometry++;
++		return;
++	}
++
++	ab->sr7420_woe_stats.wbm128_irq_polls++;
++
++	spin_lock_bh(&status_ring->lock);
++	ath12k_hal_srng_access_begin(ab, status_ring);
++
++	while (budget--) {
++		u32 info0, lo, hi_raw, paddr_hi;
++		enum hal_wbm_rel_src_module rel_src;
++		enum hal_wbm_rel_desc_type desc_type;
++
++		tx_status = ath12k_hal_srng_dst_get_next_entry(ab, status_ring);
++		if (!tx_status)
++			break;
++
++		info0 = le32_to_cpu(tx_status->info0);
++		lo = le32_to_cpu(tx_status->buf_va_lo);
++		hi_raw = le32_to_cpu(tx_status->buf_va_hi);
++
++		if (info0 & HAL_WBM_COMPL_TX_INFO0_CC_DONE) {
++			ab->sr7420_woe_stats.wbm128_cc_done_unexpected++;
++			continue;
++		}
++		if (info0 & HAL_WBM_COMPL_TX_INFO0_WBM_INTERNAL_ERROR) {
++			ab->sr7420_woe_stats.wbm128_err_desc++;
++			continue;
++		}
++
++		rel_src = u32_get_bits(info0, HAL_WBM_COMPL_TX_INFO0_REL_SRC_MODULE);
++		desc_type = u32_get_bits(info0, HAL_WBM_COMPL_TX_INFO0_DESC_TYPE);
++		ab->device_stats.tx_wbm_rel_source[rel_src]++;
++		if (rel_src != HAL_WBM_REL_SRC_MODULE_TQM ||
++		    desc_type != HAL_WBM_REL_DESC_TYPE_REL_MSDU) {
++			ab->sr7420_woe_stats.wbm128_other++;
++			continue;
++		}
++
++		paddr_hi = u32_get_bits(hi_raw, BUFFER_ADDR_INFO1_ADDR);
++		if (paddr_hi) {
++			ab->sr7420_woe_stats.wbm128_bad_hi++;
++			continue;
++		}
++
++		ab->sr7420_woe_stats.wbm128_tqm_msdu++;
++		ab->device_stats.tx_completed[0]++;
++		batch[n++] = lo;
++		if (n == ARRAY_SIZE(batch)) {
++			ab->sr7420_woe_stats.wbm128_freed +=
++				sr7420_woe_tx_free_buf_batch(SR7420_WOE_TX_PORT_5G,
++							     batch, n);
++			n = 0;
++		}
++	}
++
++	ath12k_hal_srng_access_end(ab, status_ring);
++	spin_unlock_bh(&status_ring->lock);
++
++	/* Also retry retained addresses on an empty existing NAPI poll. */
++	ab->sr7420_woe_stats.wbm128_freed +=
++		sr7420_woe_tx_free_buf_batch(SR7420_WOE_TX_PORT_5G,
++					     batch, n);
++}
++
+ void ath12k_dp_tx_completion_handler(struct ath12k_base *ab, int ring_id)
+ {
+ 	struct ath12k *ar;
+@@ -1009,6 +1094,11 @@
+ 	u64 desc_va;
+ 	enum hal_wbm_rel_src_module buf_rel_source;
+ 	enum hal_wbm_tqm_rel_reason rel_status;
++
++	if (ab->sr7420_woe_tx_active && ring_id == 0) {
++		ath12k_sr7420_woe_tx_comp_handler(ab);
++		return;
++	}
+ 
+ 	spin_lock_bh(&status_ring->lock);
+ 
+--- a/drivers/net/wireless/ath/ath12k/hal.c
++++ b/drivers/net/wireless/ath/ath12k/hal.c
+@@ -1769,9 +1769,12 @@
+ 			   val);
+ 
+ 	if (srng->ring_id != HAL_SRNG_RING_ID_WBM_IDLE_LINK) {
+-		tp_addr = hal->rdp.paddr +
+-			  ((unsigned long)srng->u.src_ring.tp_addr -
+-			   (unsigned long)hal->rdp.vaddr);
++		if (srng->sr7420_ext_tp_paddr)
++			tp_addr = srng->sr7420_ext_tp_paddr;
++		else
++			tp_addr = hal->rdp.paddr +
++				  ((unsigned long)srng->u.src_ring.tp_addr -
++				   (unsigned long)hal->rdp.vaddr);
+ 		ath12k_hif_write32(ab,
+ 				   reg_base + HAL_TCL1_RING_TP_ADDR_LSB_OFFSET(ab),
+ 				   tp_addr & HAL_ADDR_LSB_REG_MASK);
+@@ -1784,7 +1787,8 @@
+ 	reg_base = srng->hwreg_base[HAL_SRNG_REG_GRP_R2];
+ 	ath12k_hif_write32(ab, reg_base, 0);
+ 	ath12k_hif_write32(ab, reg_base + HAL_TCL1_RING_TP_OFFSET, 0);
+-	*srng->u.src_ring.tp_addr = 0;
++	if (!srng->sr7420_ext_tp_paddr)
++		*srng->u.src_ring.tp_addr = 0;
+ 
+ 	reg_base = srng->hwreg_base[HAL_SRNG_REG_GRP_R0];
+ 	val = 0;
+@@ -2357,6 +2361,8 @@
+ 	srng->msi2_addr = params->msi2_addr;
+ 	srng->msi_data = params->msi_data;
+ 	srng->msi2_data = params->msi2_data;
++	srng->sr7420_ext_tp_paddr = params->sr7420_ext_tp_paddr;
++	srng->sr7420_ext_ring = params->sr7420_ext_ring;
+ 	srng->initialized = 1;
+ 	spin_lock_init(&srng->lock);
+ 	lockdep_set_class(&srng->lock, &srng->lock_key);
+@@ -2366,8 +2372,9 @@
+ 				      (ring_num * srng_config->reg_size[i]);
+ 	}
+ 
+-	memset(srng->ring_base_vaddr, 0,
+-	       (srng->entry_size * srng->num_entries) << 2);
++	if (!srng->sr7420_ext_ring)
++		memset(srng->ring_base_vaddr, 0,
++		       (srng->entry_size * srng->num_entries) << 2);
+ 
+ 	reg_base = srng->hwreg_base[HAL_SRNG_REG_GRP_R2];
+ 
+--- a/drivers/net/wireless/ath/ath12k/hal.h
++++ b/drivers/net/wireless/ath/ath12k/hal.h
+@@ -617,6 +617,9 @@
+ 	u32 msi_data;
+ 	u32 msi2_data;
+ 
++	dma_addr_t sr7420_ext_tp_paddr;
++	bool sr7420_ext_ring;
++
+ 	/* Add more params as needed */
+ };
+ 
+@@ -686,6 +689,8 @@
+ 
+ 	/* Misc flags */
+ 	u32 flags;
++	dma_addr_t sr7420_ext_tp_paddr;
++	bool sr7420_ext_ring;
+ 
+ 	/* Lock for serializing ring index updates */
+ 	spinlock_t lock;
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -8,6 +8,7 @@
+ #include <net/cfg80211.h>
+ #include <linux/etherdevice.h>
+ #include <linux/moduleparam.h>
++#include <linux/sr7420_woe_tx.h>
+ 
+ #include "mac.h"
+ #include "core.h"
+@@ -3868,6 +3869,8 @@
+ 
+ 	arvif->ahvif = ahvif;
+ 	arvif->link_id = _link_id;
++	arvif->sr7420_woe_bank_id = DP_INVALID_BANK_ID;
++	arvif->sr7420_woe_vap_registered = false;
+ 
+ 	/* Protects the datapath stats update on a per link basis */
+ 	spin_lock_init(&arvif->link_stats_lock);
+@@ -6351,6 +6354,10 @@
+ 	if (sta->mlo)
+ 		return ret;
+ 
++	if (ar->ab->sr7420_woe_tx_active && arvif->sr7420_woe_vap_registered)
++		sr7420_woe_tx_del_sta(SR7420_WOE_TX_PORT_5G,
++				      arvif->vdev_id, arsta->addr);
++
+ 	ath12k_dp_peer_cleanup(ar, arvif->vdev_id, arsta->addr);
+ 
+ 	ret = ath12k_peer_delete(ar, arvif->vdev_id, arsta->addr);
+@@ -6437,6 +6444,33 @@
+ 		if (ret) {
+ 			ath12k_warn(ab, "failed to delay vdev start: %d\n", ret);
+ 			goto free_peer;
++		}
++	}
++
++	if (ab->sr7420_woe_tx_active && arvif->sr7420_woe_vap_registered &&
++	    !sta->mlo) {
++		struct ath12k_peer *peer;
++		struct sr7420_woe_tx_sta_cfg scfg = {};
++		bool peer_ok = false;
++
++		spin_lock_bh(&ab->base_lock);
++		peer = ath12k_peer_find(ab, arvif->vdev_id, arsta->addr);
++		if (peer) {
++			scfg.port_id = SR7420_WOE_TX_PORT_5G;
++			scfg.vdev_id = arvif->vdev_id;
++			scfg.staid = peer->peer_id;
++			ether_addr_copy(scfg.mac, arsta->addr);
++			peer_ok = true;
++		}
++		spin_unlock_bh(&ab->base_lock);
++
++		if (peer_ok) {
++			int wret = sr7420_woe_tx_set_sta(&scfg);
++
++			if (wret)
++				ath12k_warn(ab,
++					    "SR7420 WOE TX set_sta %pM vdev %u failed: %d\n",
++					    arsta->addr, arvif->vdev_id, wret);
+ 		}
+ 	}
+ 
+@@ -9869,6 +9903,45 @@
+ 
+ 	ath12k_dp_vdev_tx_attach(ar, arvif);
+ 
++	if (ab->sr7420_woe_tx_active && ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
++		int woe_bank = ath12k_dp_tx_get_woe_bank_profile(ab, arvif);
++
++		if (woe_bank != DP_INVALID_BANK_ID) {
++			struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++			struct sr7420_woe_tx_vap_cfg vcfg = {
++				.port_id = SR7420_WOE_TX_PORT_5G,
++				.vdev_id = arvif->vdev_id,
++				.pdev_id = ar->pdev->pdev_id & 3,
++				.pmac_id = ar->lmac_id & 3,
++				.bank_id = woe_bank,
++				.ndev = wdev ? wdev->netdev : NULL,
++			};
++			struct ath12k_peer *peer;
++			int wret;
++
++			ether_addr_copy(vcfg.bssid, arvif->bssid);
++			spin_lock_bh(&ab->base_lock);
++			peer = ath12k_peer_find(ab, arvif->vdev_id, arvif->bssid);
++			if (peer) {
++				vcfg.search_index = peer->hw_peer_id;
++				vcfg.cache_set_num = peer->ast_hash;
++			}
++			spin_unlock_bh(&ab->base_lock);
++
++			arvif->sr7420_woe_bank_id = woe_bank;
++			wret = sr7420_woe_tx_set_vap(&vcfg);
++			if (!wret) {
++				arvif->sr7420_woe_vap_registered = true;
++			} else {
++				ath12k_warn(ab,
++					    "SR7420 WOE TX set_vap vdev %u failed: %d\n",
++					    arvif->vdev_id, wret);
++				ath12k_dp_tx_put_bank_profile(&ab->dp, woe_bank);
++				arvif->sr7420_woe_bank_id = DP_INVALID_BANK_ID;
++			}
++		}
++	}
++
+ 	return ret;
+ 
+ err_peer_del:
+@@ -10207,6 +10280,16 @@
+ 
+ 	idr_for_each(&ar->txmgmt_idr,
+ 		     ath12k_mac_vif_txmgmt_idr_remove, vif);
++
++	if (arvif->sr7420_woe_vap_registered) {
++		sr7420_woe_tx_del_vap(SR7420_WOE_TX_PORT_5G, arvif->vdev_id);
++		arvif->sr7420_woe_vap_registered = false;
++	}
++	if (arvif->sr7420_woe_bank_id >= 0 &&
++	    arvif->sr7420_woe_bank_id != DP_INVALID_BANK_ID) {
++		ath12k_dp_tx_put_bank_profile(&ab->dp, arvif->sr7420_woe_bank_id);
++		arvif->sr7420_woe_bank_id = DP_INVALID_BANK_ID;
++	}
+ 
+ 	ath12k_mac_vif_unref(&ab->dp, vif);
+ 	ath12k_dp_tx_put_bank_profile(&ab->dp, arvif->bank_id);
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -6,7 +6,9 @@
+ 
+ #include <linux/module.h>
+ #include <linux/msi.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
++#include <linux/sr7420_woe_tx.h>
+ #include <linux/time.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -1620,6 +1622,27 @@
+ 		switch (soc_hw_version_major) {
+ 		case ATH12K_PCI_SOC_HW_VERSION_2:
+ 			ab->hw_rev = ATH12K_HW_QCN9274_HW20;
++			if (ath12k_sr7420_woe_tx_en &&
++			    of_machine_is_compatible("zte,zx279133-sr7420") &&
++			    pci_resource_start(pdev, ATH12K_PCI_BAR_NUM) == 0x20000000ULL) {
++				u32 doorbell = (u32)(pci_resource_start(pdev, ATH12K_PCI_BAR_NUM) +
++						     3 * WINDOW_START +
++						     ((HAL_SEQ_WCSS_UMAC_TCL_REG + HAL_TCL1_RING_HP) &
++						      WINDOW_RANGE_MASK));
++
++				if (doorbell == SR7420_WOE_TX_EXPECTED_DOORBELL) {
++					ab->sr7420_woe_tx_eligible = true;
++					ab->sr7420_woe_doorbell_paddr = doorbell;
++					ath12k_info(ab,
++						    "SR7420 5 GHz WOE TX-only eligible (BAR0=%#llx TCL24_HP=%#x)\n",
++						    (unsigned long long)pci_resource_start(pdev, ATH12K_PCI_BAR_NUM),
++						    doorbell);
++				} else {
++					ath12k_warn(ab,
++						    "SR7420 WOE TX: unexpected TCL24 doorbell %#x (expected %#x)\n",
++						    doorbell, SR7420_WOE_TX_EXPECTED_DOORBELL);
++				}
++			}
+ 			break;
+ 		case ATH12K_PCI_SOC_HW_VERSION_1:
+ 			ab->hw_rev = ATH12K_HW_QCN9274_HW10;

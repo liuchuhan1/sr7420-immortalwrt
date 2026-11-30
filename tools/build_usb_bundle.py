@@ -216,8 +216,8 @@ def main():
     archive_tree(payload, bundle)
     assert bundle.stat().st_size <= 64 * 1024 * 1024, 'Increase/retest RAM budget before publishing a larger bundle'
     script = (repo / 'installer/sr7420-usb.sh.in').read_text().replace(
-        '__BUNDLE_URL__', args.bundle_url).replace('__BUNDLE_SHA256__', sha256(bundle))
-    assert '__BUNDLE_' not in script
+        '__BUNDLE_URL__', args.bundle_url).replace('__BUNDLE_SHA256__', sha256(bundle)).replace('__WOE_TX__', '0')
+    assert '__BUNDLE_' not in script and '__WOE_TX__' not in script
     write(output / 'sr7420-usb.sh', script, 0o755)
     # The stock system may have neither a TLS downloader nor the hash applet.
     # Ship a separate launcher runtime, available before downloading the bundle.
@@ -234,6 +234,8 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             target.chmod(mode)
+    if (runtime / 'dlspeed-tar-check').is_file():
+        shutil.copy2(runtime / 'dlspeed-tar-check', launcher / 'dlspeed-tar-check')
     for name in ['sr7420-usb-autostart.sh', 'sr7420-usb-disable.sh']:
         shutil.copy2(repo / 'installer' / name, launcher / name)
         (launcher / name).chmod(0o755)

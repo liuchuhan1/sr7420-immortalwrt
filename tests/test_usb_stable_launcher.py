@@ -31,7 +31,7 @@ class StableLauncher(unittest.TestCase):
             self.assertEqual(hashlib.sha256(candidate).hexdigest(), report['launcher_sha256'])
             self.assertEqual(report['system_bundle_sha256'], BUNDLE_SHA)
             self.assertFalse(report['system_bundle_repacked'])
-            self.assertEqual(report['stock_autostart_backend'], 'nativeC-loopback-telnet')
+            self.assertEqual(report['stock_autostart_backend'], 'stock-dlspeed-monitor')
 
             base = contents(original)
             new = contents(candidate, executables=EXECUTABLES)
@@ -39,13 +39,16 @@ class StableLauncher(unittest.TestCase):
                      'autostart/autostart.sha256', *('autostart/' + name for name in AUTOSTART_FILES)}
             self.assertEqual(new.keys() - base.keys(), added)
             self.assertEqual(base.keys() - new.keys(), set())
-            for name in base.keys() - {'sr7420-usb.sh', 'launcher.sha256'}:
+            changed = {'sr7420-usb.sh', 'launcher.sha256', 'sr7420-usb-autostart.sh', 'sr7420-usb-disable.sh'}
+            for name in base.keys() - changed:
                 self.assertEqual(new[name], base[name], name)
+            self.assertIn(b'install --persistent', new['sr7420-usb-autostart.sh'])
+            self.assertIn(b'disable-persistent', new['sr7420-usb-disable.sh'])
             installer = new['sr7420-usb.sh'].decode()
             self.assertIn('DEFAULT_SHA=' + BUNDLE_SHA, installer)
             self.assertIn('DEFAULT_URL=' + BUNDLE_URL, installer)
-            self.assertIn('--stable)', installer)
-            self.assertIn('--autostart)', installer)
+            self.assertIn('--persistent|--stable|--autostart)', installer)
+            self.assertIn('WOE_TX=0', installer)
             self.assertEqual(manifest(new, new['launcher.sha256']), len(new) - 1)
             names = [line.split('  ', 1)[1] for line in new['launcher.sha256'].decode().splitlines()]
             self.assertEqual(set(names), new.keys() - {'launcher.sha256'})

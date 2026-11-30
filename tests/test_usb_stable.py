@@ -91,7 +91,7 @@ class USBStable(unittest.TestCase):
             'verify_policy_files /': 'verify_policy_files ./root',
             ' / sha256sum ': ' ./root sha256sum ',
             '/usr/sbin/sr7420-usb-confirm --check': 'sh ./confirm --check',
-            'limit=125': 'limit=3', 'limit=110': 'limit=3',
+            'limit=305': 'limit=3', 'limit=290': 'limit=3',
         })
         self.script('confirm', STOCK / 'sr7420-usb-confirm', common | {
             '-S /var/run/ubus/ubus.sock': '-f ./root/var/run/ubus/ubus.sock',
@@ -100,7 +100,7 @@ class USBStable(unittest.TestCase):
         self.script('guard', STOCK / 'sr7420-boot-guard', common | {
             '/usr/sbin/sr7420-usb-confirm --check': 'sh ./confirm --check',
             '/boot/boot-': './boot/boot-', ' /boot': ' ./boot',
-            '/proc/sysrq-trigger': './sysrq-trigger', '-lt 120': '-lt 3',
+            '/proc/sysrq-trigger': './sysrq-trigger', '-lt 300': '-lt 3',
         })
         self.identity = self.command('policy', 'fingerprint', './boot', './root',
                                      'sha256sum', './identity').strip()

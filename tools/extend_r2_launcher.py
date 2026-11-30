@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Add optional stable mode and autostart without repacking the published r2 system."""
+"""Add the persistent launcher to the published r2 system archive."""
 import argparse
 import gzip
 import hashlib
 import io
 import json
 import posixpath
+import struct
 import tarfile
 from pathlib import Path, PurePosixPath
 
@@ -23,7 +24,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def build(original, output):
+def build(original, output, *, dlspeed_tar_check=None):
     repo = Path(__file__).resolve().parents[1]
     original, output = Path(original), Path(output)
     raw = original.read_bytes()
@@ -70,13 +71,28 @@ def build(original, output):
         raise ValueError(f'Cannot resolve archive file: {name}')
 
     template = (repo / 'installer/sr7420-usb.sh.in').read_text(encoding='utf-8')
-    script = template.replace('__BUNDLE_URL__', BUNDLE_URL).replace('__BUNDLE_SHA256__', BUNDLE_SHA).encode('utf-8')
-    if b'__BUNDLE_' in script:
+    script = (template.replace('__BUNDLE_URL__', BUNDLE_URL).replace('__BUNDLE_SHA256__', BUNDLE_SHA)
+              .replace('__WOE_TX__', '0').encode('utf-8'))
+    if b'__BUNDLE_' in script or b'__WOE_TX__' in script:
         raise ValueError('Unsubstituted bundle field')
     put('sr7420-usb.sh', script, 0o755)
+    for name in ('sr7420-usb-autostart.sh', 'sr7420-usb-disable.sh'):
+        put(name, (repo / 'installer' / name).read_bytes(), 0o755)
     for directory, payload in (('policy', stable_payload(repo)), ('autostart', autostart_payload(repo))):
         for name, (data, mode) in payload.items():
             put(directory + '/' + name, data, mode)
+    if dlspeed_tar_check is not None:
+        helper = Path(dlspeed_tar_check).read_bytes()
+        if (len(helper) < 64 or helper[:6] != b'\x7fELF\x02\x01'
+                or struct.unpack_from('<HH', helper, 16) != (2, 183)):
+            raise ValueError('Expected an AArch64 dlspeed tar validator executable')
+        phoff, = struct.unpack_from('<Q', helper, 32)
+        phsize, phnum = struct.unpack_from('<HH', helper, 54)
+        if (phsize != 56 or phnum == 0 or phoff < 64 or phoff + phsize * phnum > len(helper)
+                or any(struct.unpack_from('<I', helper, phoff + i * phsize)[0] in (2, 3)
+                       for i in range(phnum))):
+            raise ValueError('Expected a static dlspeed tar validator executable')
+        put('dlspeed-tar-check', helper, 0o755)
     manifest = ''.join(f'{digest(file_data(name))}  {name}\n'
                        for name, (info, _) in sorted(entries.items())
                        if not info.isdir() and name != 'launcher.sha256')
@@ -95,12 +111,14 @@ def build(original, output):
     return {'base_launcher_sha256': BASE_SHA, 'system_bundle_sha256': BUNDLE_SHA,
             'system_bundle_repacked': False, 'launcher_sha256': sha256(output),
             'launcher_bytes': output.stat().st_size, 'installer_sha256': digest(script),
-            'stock_autostart_backend': 'nativeC-loopback-telnet', 'hardware_verified': False}
+            'stock_autostart_backend': 'stock-dlspeed-monitor',
+             'persistent_install_available': dlspeed_tar_check is not None, 'hardware_verified': False}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--r2-launcher', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--dlspeed-tar-check', type=Path)
     args = parser.parse_args()
-    print(json.dumps(build(args.r2_launcher, args.output), indent=2))
+    print(json.dumps(build(args.r2_launcher, args.output, dlspeed_tar_check=args.dlspeed_tar_check), indent=2))

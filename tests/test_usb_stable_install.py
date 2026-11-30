@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Exercise the stock-shell install path with a synthetic, already installed USB."""
+"""Exercise fresh and existing USB installs with a simulated stock shell."""
 import hashlib
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools'))
-from stable_payload import autostart_payload, stable_payload
+from stable_payload import AUTOSTART_FILES, autostart_payload, stable_payload
 
 SHELL = os.environ.get('SR7420_TEST_SHELL', 'sh')
 BUNDLE = 'a' * 64
 SERIAL = 'SYNTHETIC-USB'
+WOE_BLOB = b'synthetic WOE firmware for stock import tests'
+WOE_REL = 'lib/firmware/zte/zx279133/mcode_qca9224_v2.bin'
 SERVICE_LINK = 'root/etc/rc.d/S12sr7420-usb-policy'
 
 SHIM = r'''
@@ -27,7 +30,7 @@ readlink() {
 }
 unexpected() { printf '%s\n' "$*" >>./unexpected; exit 78; }
 curl() { unexpected curl; }
-tar() { unexpected tar; }
+tar() { [ -e ./simulate-format ] || unexpected tar; command tar "$@"; }
 mknod() { unexpected mknod; }
 busybox() {
  [ "$*" = --list ] || unexpected "busybox $*"
@@ -40,7 +43,7 @@ sleep() {
  if [ -f ./delayed-partition ]; then
   mv ./delayed-partition ./sys/class/block/sda2/dev
  fi
- if [ -f ./disable-during-wait ]; then rm -f ./autostart-enabled; fi
+ if [ -f ./disable-during-wait ]; then rm -f ./autostart/enabled; fi
 }
 mount() {
  case "$*" in
@@ -54,7 +57,12 @@ mount() {
 umount() {
  case "$*" in
  ./boot|./root) :;;
- ./var/sr7420-usb-work.[0-9]*) rm -f "$1/policy-identity";;
+ ./var/sr7420-usb-work.[0-9]*)
+  rm -f "$1/policy-identity"
+  if [ -e ./simulate-format ]; then
+   rm -rf "$1/unpack" "$1/device-firmware"
+   rm -f "$1/archive.names" "$1/device-board.dtb" "$1/woe-microcode"
+  fi;;
  *) unexpected "umount $*";;
  esac
 }
@@ -79,10 +87,14 @@ class USBStableInstall(unittest.TestCase):
             # MSYS can store Unix symlinks without Windows symlink privileges.
             self.env['MSYS'] = 'winsymlinks:sys'
         data = {
-            'stock-kernel': '5.4.196\n', 'proc/device-tree/model': 'ZTE 133\0',
+            'stock-kernel': '5.4.999\n', 'proc/device-tree/model': 'ZTE 133\0',
+            'proc/device-tree/compatible': 'zte,133\0',
+            'proc/mounts': 'root / jffs2 ro 0 0\nram /var tmpfs rw 0 0\n',
             'proc/meminfo': 'MemAvailable: 500000 kB\n', 'proc/self/mountinfo': '',
             'proc/swaps': '', 'sys/kernel/kexec_loaded': '0\n',
-            'autostart-enabled': 'sr7420-usb44\n',
+            'autostart/enabled': 'sr7420-usb44-dlspeed\n',
+            'autostart/usb-serial': SERIAL + '\n',
+            'autostart/usb-pin': ':'.join(['0' * 64] * 4) + '\n',
             'sys/class/block/sda/device/vendor': 'SYNTHETIC\n',
             'sys/class/block/sda/device/model': 'USB\n',
             'sys/class/block/sda/removable': '1\n', 'sys/class/block/sda/ro': '0\n',
@@ -113,6 +125,7 @@ class USBStableInstall(unittest.TestCase):
         self.manifest('root', 'root/etc/sr7420-device.sha256', ['etc/device.bin'])
         for name, (payload, _) in stable_payload(REPO).items():
             self.write('policy/' + name, payload)
+        self.autostart_fixture()
 
         source = (REPO / 'installer/sr7420-usb.sh.in').read_text(encoding='utf-8')
         source = source.replace('mkdir "$WORK/boot" "$WORK/root"', ':')
@@ -123,7 +136,9 @@ class USBStableInstall(unittest.TestCase):
             '/proc/self/mountinfo': './proc/self/mountinfo', '/proc/meminfo': './proc/meminfo',
             '/proc/swaps': './proc/swaps', '/tmp/sr7420-usb.lock': './tmp/sr7420-usb.lock',
             '/sys/kernel/kexec_loaded': './sys/kernel/kexec_loaded', '/sbin/reboot': './stock-reboot',
-            '/Plugin/sr7420-usb-autostart/enabled': './autostart-enabled',
+            '/Plugin/apps/.sr7420-usb-dlspeed': './autostart',
+            '/proc/device-tree/compatible': './proc/device-tree/compatible',
+            '/proc/mounts': './proc/mounts', '__WOE_TX__': '0',
             '/var/sr7420-usb-work.': './var/sr7420-usb-work.',
             '$WORK/boot': './boot', '$WORK/root': './root',
             '-b "/dev/$name"': '-f "./dev/$name"',
@@ -142,13 +157,13 @@ class USBStableInstall(unittest.TestCase):
         lines = [f'{hashlib.sha256((self.work / base / n).read_bytes()).hexdigest()}  {n}\n' for n in names]
         self.write(output, ''.join(lines).encode())
 
-    def run_installer(self, args=('install', '--stable'), expected=0, input_text=None):
+    def run_installer(self, args=('install', '--persistent'), expected=0, input_text=None):
         result = subprocess.run([SHELL, './sr7420-usb.sh', *args], cwd=self.work,
                                 env=self.env, input=input_text, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, expected, (result.stdout, result.stderr))
         self.assertFalse((self.work / 'unexpected').exists())
         self.assertFalse((self.work / 'tmp/sr7420-usb.lock').exists())
-        self.assertEqual(list((self.work / 'var').iterdir()), [])
+        self.assertEqual(list((self.work / 'var').rglob('*')), [], (result.stdout, result.stderr))
         return result.stdout + result.stderr
 
     def test_install_reuses_r2_and_preserves_existing_files(self):
@@ -201,69 +216,141 @@ class USBStableInstall(unittest.TestCase):
         self.assertFalse((self.work / 'root/usr/sbin/sr7420-usb-policy').exists())
         self.assertFalse((self.work / 'boot/stable-request').exists())
 
-    def test_wrong_modes_stop_without_mounting(self):
+    def test_wrong_modes_and_nonstock_layout_stop_without_mounting(self):
         self.assertIn('requires install', self.run_installer(('boot', '--stable'), expected=1))
-        for option in ('--erase', '--boot', '--retry', '--load-only'):
+        for option in ('--retry', '--load-only'):
             args = ('install', '--stable', '--autostart', option)
-            self.assertIn('--autostart requires install', self.run_installer(args, expected=1))
-        self.assertIn('--autostart requires install', self.run_installer(('boot', '--autostart'), expected=1))
-        self.write('stock-kernel', b'6.18.60\n')
-        self.assertIn('return to the validated stock system', self.run_installer(expected=1))
+            self.assertIn('--persistent requires install', self.run_installer(args, expected=1))
+        self.assertIn('--persistent requires install', self.run_installer(('boot', '--autostart'), expected=1))
+        self.write('proc/mounts', b'root / ext4 rw 0 0\nram /var tmpfs rw 0 0\n')
+        self.assertIn('use the SR7420 stock system', self.run_installer(expected=1))
         self.assertFalse((self.work / 'mount-calls').exists())
 
     def autostart_fixture(self):
         for name, (payload, _) in autostart_payload(REPO).items():
             self.write('autostart/' + name, payload)
-        self.write('autostart/manage.sh', b'#!/bin/sh\nprintf "%s\\n" "$@" >./autostart-called\nif [ -f ./capture-login ]; then cat >./autostart-login; fi\n')
-        names = ['guest-config.sh', 'guest.sh', 'host.sh', 'manage.sh']
-        self.manifest('autostart', 'autostart/autostart.sha256', names)
+        self.write('dlspeed-tar-check', b'#!/bin/sh\nexit 77\n')
+        (self.work / 'dlspeed-tar-check').chmod(0o755)
+        self.manifest('.', 'launcher.sha256', ['dlspeed-tar-check'])
+        self.write('autostart/dlspeed-manage.sh', b'''#!/bin/sh
+case "$1" in
+ check) [ ! -e ./unsupported-dlspeed ] || exit 1;;
+ install) printf '%s\\n' "$@" >./autostart-called; cat >./autostart-input;;
+ disable) printf '%s\\n' "$@" >./autostart-called;;
+ *) exit 77;;
+esac
+''')
+        self.manifest('autostart', 'autostart/autostart.sha256', AUTOSTART_FILES)
 
-    def test_autostart_only_verifies_existing_media_then_calls_manager(self):
-        self.autostart_fixture()
-        self.run_installer(('install', '--autostart'))
-        arguments = (self.work / 'autostart-called').read_text().splitlines()
-        self.assertEqual(arguments[0::2], ['install', SERIAL])
-        manifests = ['boot/boot.sha256', 'boot/device.sha256', 'boot/root.sha256', 'root/etc/sr7420-device.sha256']
-        self.assertEqual(arguments[3], ':'.join(hashlib.sha256((self.work / p).read_bytes()).hexdigest() for p in manifests))
-        self.assertNotIn('-o rw', (self.work / 'mount-calls').read_text())
-        self.assertFalse((self.work / 'boot/stable-request').exists())
-        self.assertEqual((self.work / 'boot/boot-pending').read_text(), 'sr7420-usb44\n')
+    def test_legacy_flags_enable_one_persistent_mode(self):
+        for option in ('--stable', '--autostart', '--persistent'):
+            self.run_installer(('install', option), input_text='unused input\n')
+            arguments = (self.work / 'autostart-called').read_text().splitlines()
+            self.assertEqual(arguments[0::2], ['install', SERIAL])
+            manifests = ['boot/boot.sha256', 'boot/device.sha256', 'boot/root.sha256', 'root/etc/sr7420-device.sha256']
+            self.assertEqual(arguments[3], ':'.join(hashlib.sha256((self.work / p).read_bytes()).hexdigest() for p in manifests))
+            self.assertTrue((self.work / 'boot/stable-request').exists())
+            self.assertEqual((self.work / 'boot/boot-pending').read_text(), 'sr7420-usb44\n')
+            self.assertEqual((self.work / 'autostart-input').read_bytes(), b'')
 
-    def test_autostart_accepts_credentials_as_parameters(self):
-        self.autostart_fixture()
-        self.write('capture-login', b'')
-        self.run_installer(('install', '--autostart', '--tnu', 'root', '--tnp', 'stock password'))
-        self.assertEqual((self.work / 'autostart-login').read_text(), 'root\nstock password\n')
-        self.assertNotIn('stock password', (self.work / 'autostart-called').read_text())
-
-    def test_autostart_retains_stdin_credentials(self):
-        self.autostart_fixture()
-        self.write('capture-login', b'')
-        self.run_installer(('install', '--autostart'), input_text='root\nstock password\n')
-        self.assertEqual((self.work / 'autostart-login').read_text(), 'root\nstock password\n')
-
-    def test_credential_parameters_require_a_pair_and_autostart(self):
-        self.autostart_fixture()
-        for args, message in [
-            (('install', '--autostart', '--tnu', 'root'), '--tnu and --tnp must be supplied together'),
-            (('install', '--autostart', '--tnp', 'secret'), '--tnu and --tnp must be supplied together'),
-            (('install', '--tnu', 'root', '--tnp', 'secret'), '--tnu/--tnp require install --autostart'),
-        ]:
-            self.assertIn(message, self.run_installer(args, expected=1))
-            self.assertFalse((self.work / 'autostart-called').exists())
-
-    def test_autostart_and_stable_share_one_verified_usb(self):
-        self.autostart_fixture()
-        self.assertIn('stable requested', self.run_installer(('install', '--stable', '--autostart')))
+    def test_explicit_erase_reuses_a_verified_usb(self):
+        self.run_installer(('install', '--persistent', '--serial', SERIAL, '--erase'))
         self.assertTrue((self.work / 'autostart-called').exists())
         self.assertTrue((self.work / 'boot/stable-request').exists())
 
+    def test_explicit_erase_for_unverified_usb_still_requires_matching_serial(self):
+        self.write('boot/root.sha256', b'bad manifest\n')
+        self.assertIn('formatting requires the matching --serial', self.run_installer(
+            ('install', '--persistent', '--erase'), expected=1))
+        self.assertFalse((self.work / 'autostart-called').exists())
+
+    def test_explicit_erase_refuses_unsupported_plugin_before_writable_media(self):
+        self.write('boot/root.sha256', b'bad manifest\n')
+        self.write('unsupported-dlspeed', b'')
+        self.assertIn('stock speed-test capability check failed', self.run_installer(
+            ('install', '--persistent', '--serial', SERIAL, '--erase'), expected=1))
+        self.assertNotIn('-o rw', (self.work / 'mount-calls').read_text())
+        self.assertFalse((self.work / 'autostart-called').exists())
+
+    def test_credentials_are_rejected(self):
+        for option in ('--tnu', '--tnp'):
+            self.assertIn('takes no login credentials', self.run_installer(
+                ('install', '--persistent', option, 'unused'), expected=1))
+        self.assertFalse((self.work / 'autostart-called').exists())
+
     def test_corrupt_autostart_payload_fails_before_usb_mount(self):
-        self.autostart_fixture()
-        self.write('autostart/guest.sh', b'invalid')
-        self.assertIn('invalid autostart payload', self.run_installer(('install', '--autostart'), expected=1))
+        self.write('autostart/dlspeed-hook.sh', b'invalid')
+        self.assertIn('invalid persistent launcher payload', self.run_installer(('install', '--autostart'), expected=1))
         self.assertNotIn('ext4', (self.work / 'mount-calls').read_text())
         self.assertFalse((self.work / 'autostart-called').exists())
+
+    def test_disable_dispatches_without_usb(self):
+        for command in ('disable-persistent', 'disable-autostart'):
+            self.run_installer((command,))
+            self.assertEqual((self.work / 'autostart-called').read_text(), 'disable\n')
+        self.assertFalse((self.work / 'mount-calls').exists())
+
+    def test_fresh_persistent_install_imports_and_rechecks_woe_microcode(self):
+        self.write('simulate-format', b'')
+        self.write('proc/device-tree/compatible', b'zte,133\x00other\x00')
+        self.write('stock-microcode', WOE_BLOB)
+        self.write('boot/root.sha256', b'uninstalled\n')
+        for name, value in {'sda1/start': '2048', 'sda1/size': '262144', 'sda2/start': '264192'}.items():
+            self.write('sys/class/block/' + name, f'{value}\n'.encode())
+        for name in ('amss.bin', 'm3.bin', 'bdwlan.b01', 'bdwlan.b02', 'caldata_0.bin', 'caldata_1.bin', 'fw_ini_cfg.bin'):
+            self.write('stock-radio/' + name, b'fixture')
+        for name in ('kexec', 'pci-quiesce', 'Image'):
+            self.write('payload/boot/' + name, (self.work / 'boot' / name).read_bytes())
+            (self.work / 'payload/boot' / name).chmod(0o755)
+        self.write('payload/boot/board-template.dtb', b'fixture DTB')
+        self.manifest('payload/boot', 'payload/boot/boot.sha256', ['kexec', 'pci-quiesce', 'Image', 'board-template.dtb'])
+        with tarfile.open(self.work / 'payload/rootfs.tar.gz', 'w:gz') as archive:
+            for directory in ('sbin', 'usr', 'etc'):
+                archive.add(self.work / 'root' / directory, arcname=directory)
+        self.manifest('root', 'payload/root.sha256', ['sbin/init', 'usr/sbin/sr7420-ram-init'])
+        self.write('payload/release-id', b'sr7420-usb44\n')
+        self.write('payload/woe-tx', b'sr7420-woe-tx-v1\n')
+        self.write('payload/stock-import', b'''#!/bin/sh
+printf 'fixture radio' >"$2/amss.bin"
+''')
+        self.write('payload/tools/lib/ld-musl-aarch64.so.1', b'''#!/bin/sh
+case "${3##*/}" in
+ sfdisk)
+  if [ "$4" != --version ]; then
+   cat >/dev/null
+   printf 'formatted\\n' >./format-calls
+   rm -f ./boot/boot-pending
+  fi;;
+ mke2fs) :;;
+ *) exit 77;;
+esac
+''')
+        for name in ('stock-import', 'tools/lib/ld-musl-aarch64.so.1'):
+            (self.work / 'payload' / name).chmod(0o755)
+        self.manifest('payload', 'payload/bundle.sha256', ['boot/boot.sha256', 'root.sha256', 'woe-tx'])
+        offline = self.work / 'offline.tar.gz'
+        with tarfile.open(offline, 'w:gz') as archive:
+            for entry in sorted((self.work / 'payload').iterdir()):
+                archive.add(entry, arcname=entry.name)
+        launcher = self.work / 'sr7420-usb.sh'
+        script = launcher.read_text().replace('WOE_TX=0', 'WOE_TX=1').replace(BUNDLE, hashlib.sha256(offline.read_bytes()).hexdigest())
+        script = script.replace('/lib/firmware/qcn9224', './stock-radio').replace('/etc/mcode_133/mcode_qca9224_v2.bin', './stock-microcode')
+        script = script.replace('899700d1caba348807858ad70513a0d22524761d3ca7695e58fc3e595c7694cf', hashlib.sha256(WOE_BLOB).hexdigest())
+        for number in (1, 2):
+            partition = '${DEV}' + str(number)
+            script = script.replace(f'mount -t ext4 "{partition}"', f'mount -t ext4 -o rw "{partition}"')
+        launcher.write_text(script, newline='\n')
+        args = ('install', '--persistent', '--serial', SERIAL, '--erase', '--offline', './offline.tar.gz')
+        self.write('stock-microcode', b'wrong file')
+        self.assertIn('compatible stock QCA9224 WOE microcode is unavailable', self.run_installer(args, expected=1))
+        self.assertFalse((self.work / 'format-calls').exists())
+        self.write('stock-microcode', WOE_BLOB)
+        self.assertIn('persistent setup complete', self.run_installer(args))
+        self.assertTrue((self.work / 'format-calls').exists())
+        self.assertEqual((self.work / 'root' / WOE_REL).read_bytes(), WOE_BLOB)
+        self.run_installer(('verify',))
+        self.write('root/' + WOE_REL, b'corrupt microcode')
+        self.assertIn('verification failed', self.run_installer(('verify',), expected=1))
 
     def attempt_auto_boot(self):
         return self.run_installer(

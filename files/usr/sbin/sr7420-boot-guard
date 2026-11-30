@@ -4,7 +4,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 BOOT_ID=$(cat /proc/sys/kernel/random/boot_id) || exit 1
 MARKER=/tmp/sr7420-usb-management-confirmed
 n=0
-while [ "$n" -lt 120 ]; do
+while [ "$n" -lt 300 ]; do
  sleep 1; n=$((n+1))
  [ "$(cat "$MARKER" 2>/dev/null)" = "$BOOT_ID" ] || continue
  /usr/sbin/sr7420-usb-confirm --check || continue
@@ -18,7 +18,7 @@ while [ "$n" -lt 120 ]; do
  printf 'READY externally confirmed after %s seconds boot=%s\n' "$n" "$BOOT_ID" >>/boot-state/stages.log
  exit 0
 done
-printf 'FAILED: 120-second external management confirmation deadline boot=%s\n' "$BOOT_ID" >>/boot-state/stages.log
+printf 'FAILED: 300-second external management confirmation deadline boot=%s\n' "$BOOT_ID" >>/boot-state/stages.log
 sync
 reboot -f
 sleep 5

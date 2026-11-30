@@ -1,7 +1,16 @@
 #!/bin/sh
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-[ -d /sys/module/ath12k ] && exit 0
+woe_enabled() {
+ [ "$(cat /sys/module/npu/parameters/sr7420_woe_tx_en 2>/dev/null)" = Y ]
+}
+if [ -d /sys/module/ath12k ]; then
+ if woe_enabled && [ "$(cat /sys/module/ath12k/parameters/sr7420_woe_tx_en 2>/dev/null)" != Y ]; then
+  echo 'ath12k is already loaded without WOE TX'
+  exit 1
+ fi
+ exit 0
+fi
 FW=/lib/firmware/ath12k/QCN9274/hw2.0
 for f in firmware-2.bin board-2.bin cal-pci-0001:01:00.0.bin cal-pci-0000:01:00.0.bin; do
  [ -s "$FW/$f" ] || { echo "Missing per-device stock import: $f"; exit 1; }
@@ -11,7 +20,13 @@ for d in 0001:01:00.0 0000:01:00.0; do
  [ -e "/sys/bus/pci/devices/$d/driver_override" ]
  echo none >"/sys/bus/pci/devices/$d/driver_override"
 done
-modprobe ath12k sr7420_survey64=1 sr7420_wsi_pair_diag=1 sr7420_mlo_setup_fixed16=0 sr7420_mlo_peer_limit=137 sr7420_fw_bridge=1 sr7420_stock_params=1 sr7420_no_caldb=1 sr7420_start_stock_bcnrate=0 sr7420_ini_download=1 sr7420_mem_mode=1 sr7420_start_from_conf=1 sr7420_defer_ap_start=1 sr7420_start_he_ops=3 sr7420_start_fixed132=0 sr7420_start_regdomain=4 sr7420_start_tail=0 sr7420_diag_payload=0 debug_mask=0
+if woe_enabled; then
+ # ubox modprobe loads dependencies but does not pass module parameters.
+ modprobe mhi
+ /sbin/insmod "/lib/modules/$(uname -r)/ath12k.ko" sr7420_woe_tx_en=1
+else
+ modprobe ath12k
+fi
 # Stock evidence: PCIe1 is 2.4 GHz; PCIe0 is 5 GHz. Match each PCIe path separately.
 for d in 0001:01:00.0 0000:01:00.0; do
  printf '\n' >"/sys/bus/pci/devices/$d/driver_override"

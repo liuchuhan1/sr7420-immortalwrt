@@ -1,0 +1,2963 @@
+--- a/drivers/net/ethernet/zte/Makefile
++++ b/drivers/net/ethernet/zte/Makefile
+@@ -5,7 +5,8 @@
+ 	       zx279133-mac.o zx279133-netdev.o zx279133-offload-api.o \
+ 	       zx279133-ptp.o
+ 
+-npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o
++npu-y += zx279133-host.o zx279133-native.o zx279133-meter.o zx279133-qos.o \
++	 zx279133-woe-tx.o
+ npu-$(CONFIG_ZTE_ZX279133_NATIVE_DEBUG) += zx279133-native-debug.o
+ 
+ obj-$(CONFIG_ZTE_ZX279133_LAN_CONDUIT) += zx279133-lan-conduit.o
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-bp-pending.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef ZX279133_BP_PENDING_H
++#define ZX279133_BP_PENDING_H
++
++/* The caller validates the address and serializes access. One entry per BP slot. */
++#define ZX_BP_PENDING_CAPACITY 16384U
++struct zx_bp_pending {
++	unsigned short slot[ZX_BP_PENDING_CAPACITY];
++	unsigned int bits[ZX_BP_PENDING_CAPACITY / 32U];
++	unsigned int head, tail, count;
++};
++
++/* 1 = retained, 0 = duplicate pending slot, -1 = invalid/full. */
++static inline int zx_bp_pending_push(struct zx_bp_pending *q, unsigned int slot)
++{
++	unsigned int mask;
++
++	if (slot >= ZX_BP_PENDING_CAPACITY)
++		return -1;
++	mask = 1U << (slot & 31U);
++	if (q->bits[slot >> 5] & mask)
++		return 0;
++	if (q->count == ZX_BP_PENDING_CAPACITY)
++		return -1;
++	q->slot[q->tail] = slot;
++	q->tail = (q->tail + 1U) & (ZX_BP_PENDING_CAPACITY - 1U);
++	q->bits[slot >> 5] |= mask;
++	q->count++;
++	return 1;
++}
++
++static inline unsigned int zx_bp_pending_front(const struct zx_bp_pending *q)
++{
++	return q->slot[q->head];
++}
++
++/* Only pop after the address was written to the next hardware producer slot. */
++static inline void zx_bp_pending_pop(struct zx_bp_pending *q)
++{
++	unsigned int slot = q->slot[q->head];
++
++	q->bits[slot >> 5] &= ~(1U << (slot & 31U));
++	q->head = (q->head + 1U) & (ZX_BP_PENDING_CAPACITY - 1U);
++	q->count--;
++}
++
++static inline int zx_bp_ring_next(unsigned int wr, unsigned int rd,
++				 unsigned int *next)
++{
++	*next = (wr + 1U) & (ZX_BP_PENDING_CAPACITY - 1U);
++	return *next != rd;
++}
++#endif
+--- a/drivers/net/ethernet/zte/zx279133-host.c
++++ b/drivers/net/ethernet/zte/zx279133-host.c
+@@ -24,6 +24,8 @@
+ #define ZX279133_HOST_FLAGS	0xa0000000
+ #define ZX279133_HOST_PORT_MIN	59
+ #define ZX279133_HOST_PORT_MAX	62
++#define ZX279133_WIFI_PORT_MIN	0x10
++#define ZX279133_WIFI_PORT_MAX	0x17
+ 
+ struct zte_nppt_host {
+ 	struct list_head node;
+@@ -150,8 +152,9 @@
+ 	u32 words[4];
+ 	int i, ret;
+ 
+-	if (!is_valid_ether_addr(mac) || port < ZX279133_HOST_PORT_MIN ||
+-	    port > ZX279133_HOST_PORT_MAX)
++	if (!is_valid_ether_addr(mac) ||
++	    !((port >= ZX279133_HOST_PORT_MIN && port <= ZX279133_HOST_PORT_MAX) ||
++	      (port >= ZX279133_WIFI_PORT_MIN && port <= ZX279133_WIFI_PORT_MAX)))
+ 		return ERR_PTR(-EOPNOTSUPP);
+ 	if (atomic_read(&manager->sync_pending))
+ 		return ERR_PTR(-EAGAIN);
+--- a/drivers/net/ethernet/zte/zx279133-main.c
++++ b/drivers/net/ethernet/zte/zx279133-main.c
+@@ -178,6 +178,7 @@
+ 	ret = zx279133_vlan_config_replay(eth);
+ 	if (ret)
+ 		goto err_route_off;
++	zx279133_woe_tx_hw_resume(eth);
+ 	/* Admit configured VLANs before reopening the packet path. */
+ 	zx279133_route_set(eth, true);
+ 	if (!eth->lan_only)
+@@ -240,6 +241,7 @@
+ 	if (!eth->lan_only)
+ 		zx279133_xmac_set_enabled(eth, false);
+ 	zx279133_flow_offload_flush(eth);
++	zx279133_woe_tx_hw_suspend(eth);
+ 	zx279133_qos_stop(eth);
+ 	if (eth->xpcs_runtime_held)
+ 		zx279133_xpcs_set_bypass(eth, false);
+@@ -573,6 +575,9 @@
+ 	ret = zx279133_flow_offload_init(eth);
+ 	if (ret)
+ 		return ret;
++	ret = zx279133_woe_tx_init(eth);
++	if (ret)
++		return ret;
+ 	dev_info(dev, "NPU probe: shared NP resource manager ready\n");
+ 	if (!eth->lan_only) {
+ 		ret = zx279133_wanid_debugfs_init(eth);
+@@ -586,8 +591,11 @@
+ 	ndev->netdev_ops = &zx279133_netdev_ops;
+ 	ndev->ethtool_ops = &zx279133_ethtool_ops;
+ 	ndev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+-	if (zx279133_tx_hw_csum) {
+-		/* IDM checksum generation is IPv4/TCP-only. */
++	if (zx279133_tx_hw_csum && !zx279133_woe_tx_param_enabled()) {
++		/* IDM checksum generation is IPv4/TCP-only and calibrated for
++		 * mcode_intel.bin; mcode_qca9224_v2 leaves ~55% of TCP
++		 * CHECKSUM_PARTIAL frames with unmodified pseudo-headers.
++		 */
+ 		ndev->hw_features |= NETIF_F_HW_CSUM;
+ 		ndev->features |= NETIF_F_HW_CSUM;
+ 		ndev->vlan_features |= NETIF_F_HW_CSUM;
+@@ -781,5 +789,6 @@
+ module_platform_driver(zx279133_eth_driver);
+ 
+ MODULE_FIRMWARE("zte/zx279133/mcode_intel.bin");
++MODULE_FIRMWARE("zte/zx279133/mcode_qca9224_v2.bin");
+ MODULE_DESCRIPTION("ZTE ZX279133 NPPT Ethernet driver");
+ MODULE_LICENSE("GPL");
+--- a/drivers/net/ethernet/zte/zx279133-native-debug.c
++++ b/drivers/net/ethernet/zte/zx279133-native-debug.c
+@@ -46,7 +46,7 @@
+ 	[NATIVE_PVID] = { "pvid", 1, 2, { 64, 4095, 7 } },
+ 	[NATIVE_INVLAN] = { "invlan", 1, 1, { 63, 1 } },
+ 	[NATIVE_PPU_CONTEXT] = { "ppu-context", 1, 0, { 7 } },
+-	[NATIVE_PPU_CAPTURE] = { "ppu-capture", 1, 0, { 3406 } },
++	[NATIVE_PPU_CAPTURE] = { "ppu-capture", 1, 0, { 5304 } },
+ 	[NATIVE_PPU_VID_PROBE] = { "ppu-vid-probe", 0, 0 },
+ 	[NATIVE_PPU_ME_STATS] = { "ppu-me-stats", 0, 0 },
+ 	[NATIVE_RED_BUFFER] = { "red-buffer", 1, 9,
+--- a/drivers/net/ethernet/zte/zx279133-netdev.c
++++ b/drivers/net/ethernet/zte/zx279133-netdev.c
+@@ -352,6 +352,7 @@
+ 		goto drop;
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+ 		hw_csum = zx279133_tx_hw_csum &&
++			!zx279133_woe_tx_param_enabled() &&
+ 			skb->len >= ETH_ZLEN &&
+ 			zx279133_tx_csum_supported(skb);
+ 		if (!hw_csum) {
+--- a/drivers/net/ethernet/zte/zx279133-np.c
++++ b/drivers/net/ethernet/zte/zx279133-np.c
+@@ -1573,6 +1573,7 @@
+ 	{ 0x6e, 3, 0x6, 0x88 },    { 0x6b, 3, 0x4, 0x45 },
+ 	{ 0x6f, 3, 0x4, 0x44 },
+ 	{ 0x69, 4, 0xa0, 0x40000000 },
++	{ 0x6a, 1, 0x1, 0x24 },
+ };
+ 
+ static const u32 zx279133_se_sdt_bit_len[8] = {
+@@ -1707,6 +1708,11 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (sdt_no == 0x6e && !multi) {
++		eth->se_wifi_staid_tid = t;
++		eth->se_wifi_staid_tid_valid = true;
++	}
++
+ 	/* hash_multi_index_info_hw_set_default(): zero the HW index info. */
+ 	if (multi)
+ 		return zx279133_se_parser_write(eth, t | 0x8600, &data, 1);
+@@ -1831,6 +1837,13 @@
+ 	u32 node[2];
+ 	unsigned int i;
+ 	int ret;
++
++	eth->se_wifi_global_base = 0;
++	eth->se_wifi_bssid_base = 0;
++	eth->se_wifi_tid_base = 0;
++	eth->se_wifi_ssid_base = 0;
++	eth->se_wifi_bssid_ext_base = 0;
++	eth->se_wifi_staid_tid_valid = false;
+ 
+ 	/* se_age_manage_init: parser age table depth register. */
+ 	writel(2047, eth->pps_base + 0x400c4);
+@@ -1854,6 +1867,25 @@
+ 				return dev_err_probe(eth->dev, ret,
+ 					"SE ERAM SDT %#x write failed\n",
+ 					sdt_no);
++			switch (sdt_no) {
++			case 0x64:
++				eth->se_wifi_global_base = base;
++				break;
++			case 0x65:
++				eth->se_wifi_bssid_base = base;
++				break;
++			case 0x67:
++				eth->se_wifi_tid_base = base;
++				break;
++			case 0x68:
++				eth->se_wifi_ssid_base = base;
++				break;
++			case 0x6a:
++				eth->se_wifi_bssid_ext_base = base;
++				break;
++			default:
++				break;
++			}
+ 			if (type == 5) {
+ 				node[0] = depth << 2;
+ 				node[1] = (16 * (base & 0xffff)) |
+@@ -2132,84 +2164,266 @@
+ 	bool patched = false, key_patched = false;
+ 	int key_restored = 0;
+ 
+-	switch (pc) {
+-	case 10:
+-	case 561:
+-		query = 0x0701000018380523ULL;
+-		break;
+-	case 77:
+-	case 106:
+-		query = 0x0018000120800004ULL;
+-		break;
+-	case 78:
+-		query = 0x01080027823ccbe0ULL;
+-		break;
+-	case 107:
+-		query = 0x01080036024d4be0ULL;
+-		break;
+-	/* R12/R13: sample the IPv4 constructor before each instruction.
+-	 * The displaced instruction is replayed by the existing restore path.
+-	 * This does not change the query layout or enable VLAN classification.
+-	 */
+-	case 133:
+-		query = 0x0750000028122880ULL;
+-		break;
+-	case 134:
+-		query = 0x0750100028182887ULL;
+-		break;
+-	case 135:
+-		query = 0x07500000280c2860ULL;
+-		break;
+-	case 136:
+-		query = 0x0750100018782863ULL;
+-		break;
+-	case 137:
+-		query = 0x0750500018702863ULL;
+-		break;
+-	case 138:
+-		query = 0x0750900008000523ULL;
+-		break;
+-	case 139:
+-	case 650:
+-		query = READ_ONCE(eth->vid_key_active) ?
+-			0x0500c09c0000852bULL : 0x0010c0000000001fULL;
+-		break;
+-	case 140:
+-		query = 0x0000000000000000ULL;
+-		break;
+-	case 141:
+-		query = 0x0550d01800000522ULL;
+-		break;
+-
+-	case 142:
+-	case 653:
+-	case 2949:
+-	case 3398:
+-		query = 0x0018000560800004ULL;
+-		break;
+-	case 143:
+-		query = 0x01080048004b4be0ULL;
+-		break;
+-	case 150:
+-	case 661:
+-	case 2957:
+-	case 3406:
+-		query = 0x00180001c0800004ULL;
+-		break;
+-	case 151:
+-		query = 0x0108004c0304cbe0ULL;
+-		break;
+-	case 1277:
+-	case 1482:
+-	case 1489:
+-	case 1788:
+-		query = 0x00180081a9000004ULL;
+-		break;
+-	default:
+-		return -EOPNOTSUPP;
+-	}
+-	if (READ_ONCE(eth->ppu_firmware_crc32) != 0xef1d7647)
++	if (READ_ONCE(eth->ppu_firmware_crc32) == 0xef1d7647) {
++		switch (pc) {
++		case 10:
++		case 561:
++			query = 0x0701000018380523ULL;
++			break;
++		case 77:
++		case 106:
++			query = 0x0018000120800004ULL;
++			break;
++		case 78:
++			query = 0x01080027823ccbe0ULL;
++			break;
++		case 107:
++			query = 0x01080036024d4be0ULL;
++			break;
++		/* R12/R13: sample the IPv4 constructor before each instruction.
++		 * The displaced instruction is replayed by the existing restore path.
++		 * This does not change the query layout or enable VLAN classification.
++		 */
++		case 133:
++			query = 0x0750000028122880ULL;
++			break;
++		case 134:
++			query = 0x0750100028182887ULL;
++			break;
++		case 135:
++			query = 0x07500000280c2860ULL;
++			break;
++		case 136:
++			query = 0x0750100018782863ULL;
++			break;
++		case 137:
++			query = 0x0750500018702863ULL;
++			break;
++		case 138:
++			query = 0x0750900008000523ULL;
++			break;
++		case 139:
++		case 650:
++			query = READ_ONCE(eth->vid_key_active) ?
++				0x0500c09c0000852bULL : 0x0010c0000000001fULL;
++			break;
++		case 140:
++			query = 0x0000000000000000ULL;
++			break;
++		case 141:
++			query = 0x0550d01800000522ULL;
++			break;
++		case 142:
++		case 653:
++		case 2949:
++		case 3398:
++			query = 0x0018000560800004ULL;
++			break;
++		case 143:
++			query = 0x01080048004b4be0ULL;
++			break;
++		case 150:
++		case 661:
++		case 2957:
++		case 3406:
++			query = 0x00180001c0800004ULL;
++			break;
++		case 151:
++			query = 0x0108004c0304cbe0ULL;
++			break;
++		case 1277:
++		case 1482:
++		case 1489:
++		case 1788:
++			query = 0x00180081a9000004ULL;
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	} else if (!vid_probe && READ_ONCE(eth->ppu_firmware_crc32) == 0x93619efb) {
++		/* Calibrated checkpoints for mcode_qca9224_v2.bin (crc32 0x93619efb).
++		 * Exact instruction word match and full restore/replay still apply.
++		 */
++		switch (pc) {
++		case 144:
++		case 658:
++			query = READ_ONCE(eth->vid_key_active) ?
++				0x0500c09c0000852bULL : 0x0010c0000000001fULL;
++			break;
++		case 147:
++		case 661:
++			query = 0x0018000560800004ULL;
++			break;
++		case 344:
++		case 855:
++			query = 0x0018061800620533ULL;
++			break;
++		case 348:
++			query = 0x010800ae8792cbc0ULL;
++			break;
++		case 662:
++			query = 0x0108014b814ecbe0ULL;
++			break;
++		case 663:
++			query = 0x0500c12c0000852cULL;
++			break;
++		case 669:
++			query = 0x00180001c0800004ULL;
++			break;
++		case 670:
++			query = 0x0108014f82f7cbe0ULL;
++			break;
++		case 673:
++			query = 0x0290832600024041ULL;
++			break;
++		case 856:
++			query = 0x010801ac844dcac0ULL;
++			break;
++		case 896:
++			query = 0x010801c085c7caa0ULL;
++			break;
++		case 898:
++			query = 0x010801c18792cbc0ULL;
++			break;
++		case 899:
++			query = 0x010801c201c75f40ULL;
++			break;
++		case 906:
++		case 918:
++			query = 0x0018000120800004ULL;
++			break;
++		case 908:
++			query = 0x010801c681d0cbe0ULL;
++			break;
++		case 919:
++			query = 0x010801cc01d0cbe0ULL;
++			break;
++		case 929:
++			query = 0x029896780004f607ULL;
++			break;
++		case 3877:
++			query = 0x021180a4000400e7ULL;
++			break;
++		case 3943:
++			query = 0x02987a7800055605ULL;
++			break;
++		case 3944:
++			query = 0x010807b481c1b220ULL;
++			break;
++		case 3945:
++			query = 0x010807b500ae8520ULL;
++			break;
++		case 3955:
++			query = 0x010807ba09738520ULL;
++			break;
++		case 4840:
++			query = 0x0140000000000523ULL;
++			break;
++		case 4841:
++			query = 0x0018000c80000002ULL;
++			break;
++		case 4842:
++			query = 0x010809758997bfe0ULL;
++			break;
++		case 4843:
++			query = 0x010809760997b9e0ULL;
++			break;
++		case 4865:
++			query = 0x0018061806520533ULL;
++			break;
++		case 4866:
++			query = 0x010809818998cfe0ULL;
++			break;
++		case 4867:
++			query = 0x0110000009e44a20ULL;
++			break;
++		case 4868:
++			query = 0x0110000009feca00ULL;
++			break;
++		case 4869:
++			query = 0x010809830990cb80ULL;
++			break;
++		case 4870:
++			query = 0x050180a400000527ULL;
++			break;
++		case 4897:
++			query = 0x0108099109a74ba0ULL;
++			break;
++		case 4898:
++			query = 0x0108099189a64f60ULL;
++			break;
++		case 4908:
++			query = 0x0018061806740533ULL;
++			break;
++		case 4909:
++			query = 0x0108099709a954e0ULL;
++			break;
++		case 4940:
++			query = 0x0104700062000526ULL;
++			break;
++		case 4948:
++			query = 0x01046000c8000527ULL;
++			break;
++		case 4872:
++			query = 0x0108098489a23bc0ULL;
++			break;
++		case 4874:
++			query = 0x0018000de1000004ULL;
++			break;
++		case 4878:
++			query = 0x0018000dc1800004ULL;
++			break;
++		case 4879:
++			query = 0x0108098809a45be0ULL;
++			break;
++		case 4880:
++			query = 0x06909a782c0144a5ULL;
++			break;
++		case 4894:
++			query = 0x0018061806740533ULL;
++			break;
++		case 4895:
++			query = 0x0108099009a954e0ULL;
++			break;
++		case 4896:
++			query = 0x010809908a400520ULL;
++			break;
++		case 4911:
++			query = 0x010470000e000526ULL;
++			break;
++		case 4913:
++			query = 0x0104700002000526ULL;
++			break;
++		case 4932:
++			query = 0x0104700004000526ULL;
++			break;
++		case 4936:
++			query = 0x0104700006000526ULL;
++			break;
++		case 4942:
++			query = 0x0104700000000526ULL;
++			break;
++		case 4946:
++			query = 0x010470006a000526ULL;
++			break;
++		case 5248:
++			query = 0x0506852bc0008525ULL;
++			break;
++		case 5261:
++			query = 0x01080a470a5ccae0ULL;
++			break;
++		case 5281:
++			query = 0x0018061806a00533ULL;
++			break;
++		case 5304:
++			query = 0x0018000000000000ULL;
++			break;
++		default:
++			return -EOPNOTSUPP;
++		}
++	} else {
+ 		return -ESTALE;
++	}
+ 	*selected = 0xff;
+ 	context->key_rc = -ENODATA;
+ 	context->firmware_crc = READ_ONCE(eth->ppu_firmware_crc32);
+@@ -2433,6 +2647,8 @@
+ static int zx279133_ppu_mcode_prepare(struct zx279133_eth *eth)
+ {
+ 	const struct firmware *fw;
++	const char *mcode_name;
++	bool qca9224_mcode = false;
+ 	const u8 *p;
+ 	const u8 *end;
+ 	u32 lo[4], hi[4];
+@@ -2447,7 +2663,10 @@
+ 	eth->ppu_version_valid = false;
+ 	WRITE_ONCE(eth->rx_hash_active, false);
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, false);
+-	ret = request_firmware(&fw, "zte/zx279133/mcode_intel.bin", eth->dev);
++	mcode_name = zx279133_woe_tx_param_enabled() ?
++		     "zte/zx279133/mcode_qca9224_v2.bin" :
++		     "zte/zx279133/mcode_intel.bin";
++	ret = request_firmware(&fw, mcode_name, eth->dev);
+ 	if (ret)
+ 		return dev_err_probe(eth->dev, ret,
+ 				     "failed to load PPU microcode\n");
+@@ -2469,16 +2688,29 @@
+ 	if (rx_hash && !hash)
+ 		dev_warn(eth->dev, "uncalibrated PPU firmware; retaining native RX queues\n");
+ 
+-	if (vlan_offload &&
+-	    (fw_crc != 0xef1d7647 || fw->size != 103456 ||
+-	     get_unaligned_be64(fw->data + 16 + 139 * 8) !=
+-					0x0010c0000000001fULL ||
+-	     get_unaligned_be64(fw->data + 16 + 650 * 8) !=
+-					0x0010c0000000001fULL ||
+-	     get_unaligned_be64(fw->data + 16 + 582 * 8) !=
+-					0x0704c00018680523ULL)) {
+-		release_firmware(fw);
+-		return -ESTALE;
++	qca9224_mcode = (fw->size == 103456 && fw_crc == 0x93619efb);
++	if (zx279133_woe_tx_param_enabled())
++		dev_info(eth->dev, "loaded PPU microcode %s (size=%zu crc32=%#08x)\n",
++			 mcode_name, fw->size, fw_crc);
++	if (vlan_offload) {
++		bool intel_ok = (fw_crc == 0xef1d7647 && fw->size == 103456 &&
++				 get_unaligned_be64(fw->data + 16 + 139 * 8) ==
++						0x0010c0000000001fULL &&
++				 get_unaligned_be64(fw->data + 16 + 650 * 8) ==
++						0x0010c0000000001fULL &&
++				 get_unaligned_be64(fw->data + 16 + 582 * 8) ==
++						0x0704c00018680523ULL);
++		bool qca_ok = (qca9224_mcode &&
++			       get_unaligned_be64(fw->data + 16 + 144 * 8) ==
++						0x0010c0000000001fULL &&
++			       get_unaligned_be64(fw->data + 16 + 658 * 8) ==
++						0x0010c0000000001fULL &&
++			       get_unaligned_be64(fw->data + 16 + 585 * 8) ==
++						0x0704c00018680523ULL);
++		if (!intel_ok && !qca_ok) {
++			release_firmware(fw);
++			return -ESTALE;
++		}
+ 	}
+ 	agclk = readl(eth->pps_base + ZX279133_PPU_AGCLK_CFG);
+ 	if (agclk & ZX279133_PPU_CORE_AGCLK)
+@@ -2497,11 +2729,19 @@
+ 		 * WAN PC582 loads SPR19 from packet metadata word 13. Keep the
+ 		 * following gap/packing instructions and both IPv6 paths intact.
+ 		 */
+-		if (vlan_offload && i == 136) {
++		if (vlan_offload && !qca9224_mcode && i == 136) {
+ 			hi[3] = 0x0500c09c;
+ 			lo[3] = 0x0000852b;
+ 		}
+-		if (vlan_offload && i == 648) {
++		if (vlan_offload && !qca9224_mcode && i == 648) {
++			hi[2] = 0x0500c09c;
++			lo[2] = 0x0000852b;
++		}
++		if (vlan_offload && qca9224_mcode && i == 144) {
++			hi[0] = 0x0500c09c;
++			lo[0] = 0x0000852b;
++		}
++		if (vlan_offload && qca9224_mcode && i == 656) {
+ 			hi[2] = 0x0500c09c;
+ 			lo[2] = 0x0000852b;
+ 		}
+--- a/drivers/net/ethernet/zte/zx279133-offload-api.c
++++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
+@@ -10,6 +10,7 @@
+ #include <linux/ktime.h>
+ #include <linux/rwsem.h>
+ #include <linux/zte_nppt_offload.h>
++#include <linux/sr7420_woe_tx.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
+ #include "zx279133.h"
+@@ -417,6 +418,8 @@
+ 		*gemport = zx279133_tx_port;
+ 		return ZX279133_FLOW_PORT_WAN;
+ 	}
++	if (sr7420_woe_tx_lookup_netdev(dev, gemport))
++		return ZX279133_FLOW_PORT_WIFI;
+ 	if (!eth->lan_ndev ||
+ 	    (dev != eth->lan_ndev &&
+ 	     dev_get_iflink(dev) != eth->lan_ndev->ifindex))
+--- a/drivers/net/ethernet/zte/zx279133-offload-debug.h
++++ b/drivers/net/ethernet/zte/zx279133-offload-debug.h
+@@ -270,6 +270,8 @@
+ 				    &p->xlate.dst_addr, be16_to_cpu(p->xlate.dst_port));
+ 	zx279133_diag_print(s, "src_mac=%pM dst_mac=%pM key=%16phN reply_key=%16phN\n",
+ 			    p->data.eth.h_source, p->data.eth.h_dest, e->key, e->reply_key);
++	zx279133_diag_print(s, "age_poll_samples=%llu age_used_samples=%llu lastused_jiffies=%lu now_jiffies=%lu age_sample_source=existing_stats_poll\n",
++			    e->debug_age_polls, e->debug_age_hits, e->lastused, jiffies);
+ 	if (e->stat_group)
+ 		zx279133_diag_print(s, "counter_scope=endpoint-group group_refs=%u per_flow_bytes=unavailable\n",
+ 				    e->stat_group->refs);
+--- a/drivers/net/ethernet/zte/zx279133-offload.c
++++ b/drivers/net/ethernet/zte/zx279133-offload.c
+@@ -28,6 +28,7 @@
+ #include <linux/module.h>
+ #include <linux/hex.h>
+ #include <linux/zte_nppt_offload.h>
++#include <linux/sr7420_woe_tx.h>
+ #include <linux/zte_nppt_native.h>
+ #include "zx279133-policy.h"
+ 
+@@ -137,6 +138,8 @@
+ #ifdef CONFIG_DEBUG_FS
+ 	unsigned long debug_cookie;
+ 	u64 debug_generation;
++	u64 debug_age_polls;
++	u64 debug_age_hits;
+ #endif
+ 	struct zx279133_flow_spec spec;
+ 	struct zte_nppt_meter *meter;
+@@ -857,7 +860,8 @@
+ 		*ingress = zte_nppt_dev_port(offload->np, idev,
+ 						  &igemport);
+ 	}
+-	if (*ingress == ZX279133_FLOW_PORT_NONE) {
++	if (*ingress == ZX279133_FLOW_PORT_NONE ||
++	    *ingress == ZX279133_FLOW_PORT_WIFI) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported ingress device");
+ 		return -EOPNOTSUPP;
+ 	}
+@@ -1017,6 +1021,18 @@
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "unsupported egress or WAN-to-WAN path");
+ 		return -EOPNOTSUPP;
+ 	}
++	if (*egress == ZX279133_FLOW_PORT_WIFI) {
++		if (!sr7420_woe_tx_sta_ready(data->eth.h_dest, *gemport)) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "WOE Wi-Fi STA not ready for TX offload");
++			return -EOPNOTSUPP;
++		}
++		if (*pppoe_sid || data->vlan_push) {
++			NL_SET_ERR_MSG_MOD(f->common.extack,
++					   "WOE Wi-Fi egress does not support PPPoE/VLAN push");
++			return -EOPNOTSUPP;
++		}
++	}
+ 	if (*pppoe_sid && *ingress != ZX279133_FLOW_PORT_LAN) {
+ 		NL_SET_ERR_MSG_MOD(f->common.extack, "PPPoE push requires LAN ingress");
+ 		return -EOPNOTSUPP;
+@@ -1385,20 +1401,25 @@
+ 		 */
+ 		peer = rhashtable_lookup_fast(&offload->reply_flows, entry->key,
+ 					      zx279133_flow_reply_ht_params);
+-		ret = zx279133_flow_peer_validate(peer, block->fblock, block->flowtable,
+-						  f->common.extack);
+-		if (ret)
+-			goto out_free;
+-		if ((data.vlan.tagged || data.vlan_push ||
+-		     peer->spec.data.vlan.tagged || peer->spec.data.vlan_push) &&
+-		    !zx279133_flow_vlan_peer_matches(&data, &peer->spec.data,
+-					 zx279133_wan_vlan_enabled(offload->np))) {
+-			NL_SET_ERR_MSG_MOD(f->common.extack,
+-				"NPPT VLAN reverse action does not match upstream VID");
+-			ret = -EOPNOTSUPP;
+-			goto out_free;
+-		}
+-		pppoe = peer->pppoe;
++		if (!peer && egress == ZX279133_FLOW_PORT_WIFI) {
++			/* Stage B TX-only: Wi-Fi uplink stays on software ath12k. */
++			pppoe = false;
++		} else {
++			ret = zx279133_flow_peer_validate(peer, block->fblock, block->flowtable,
++							  f->common.extack);
++			if (ret)
++				goto out_free;
++			if ((data.vlan.tagged || data.vlan_push ||
++			     peer->spec.data.vlan.tagged || peer->spec.data.vlan_push) &&
++			    !zx279133_flow_vlan_peer_matches(&data, &peer->spec.data,
++						 zx279133_wan_vlan_enabled(offload->np))) {
++				NL_SET_ERR_MSG_MOD(f->common.extack,
++					"NPPT VLAN reverse action does not match upstream VID");
++				ret = -EOPNOTSUPP;
++				goto out_free;
++			}
++			pppoe = peer->pppoe;
++		}
+ 	}
+ 	/* PPPoE pop stays out of the finite IKEY table in a full entry. */
+ 	entry->pppoe = pppoe;
+@@ -1526,7 +1547,8 @@
+ 		xa_erase(&offload->flows, f->cookie);
+ 		goto out_clear_ikey;
+ 	}
+-	if (egress == ZX279133_FLOW_PORT_LAN) {
++	if (egress == ZX279133_FLOW_PORT_LAN ||
++	    egress == ZX279133_FLOW_PORT_WIFI) {
+ 		entry->host = zte_nppt_host_get(offload->np, data.eth.h_dest, gemport);
+ 		if (IS_ERR(entry->host)) {
+ 			ret = PTR_ERR(entry->host);
+@@ -1811,6 +1833,11 @@
+ 			NL_SET_ERR_MSG_MOD(f->common.extack, "NPPT age read failed");
+ 			goto out_unlock;
+ 		}
++#ifdef CONFIG_DEBUG_FS
++		/* Observe the existing age poll; diagnostics never clear age bits. */
++		entry->debug_age_polls++;
++		entry->debug_age_hits += used;
++#endif
+ 		if (used)
+ 			entry->lastused = jiffies;
+ 	}
+--- a/drivers/net/ethernet/zte/zx279133-tm.c
++++ b/drivers/net/ethernet/zte/zx279133-tm.c
+@@ -255,25 +255,50 @@
+ 		eth->qmg_saved[i] = readl(eth->base + zx279133_qmg_offsets[i]);
+ 	eth->qmg_prepared = true;
+ 
+-	writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
+-	       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x5e00),
+-	       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
+-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x2bb8) |
+-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x2fa0),
+-	       eth->base + ZX279133_QMG_WATERMARK);
+-	writel((eth->qmg_saved[2] &
+-		~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+-	       ZX279133_QMG_ENABLE_BIT |
+-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x4e00),
+-	       eth->base + ZX279133_QMG_DESC_OUT);
+-	writel((eth->qmg_saved[3] &
+-		~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
+-	       ZX279133_QMG_ENABLE_BIT |
+-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
+-	       eth->base + ZX279133_QMG_WOE_OUT);
+-	writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
+-	       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x3000),
+-	       eth->base + ZX279133_QMG_DESC_IN);
++	if (zx279133_woe_tx_param_enabled()) {
++		/* Stock SR7420 tm_qmg_init(): extend_mode=1, desc_mode=1 (32B),
++		 * EXT_SERAM_NUM_USED_BY_WOE=0. Must precede QMG_RAM_REQ.
++		 */
++		writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
++		       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x3e00),
++		       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
++		writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4bb8) |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x4fa0),
++		       eth->base + ZX279133_QMG_WATERMARK);
++		writel((eth->qmg_saved[2] &
++			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
++		       ZX279133_QMG_ENABLE_BIT |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x3e00),
++		       eth->base + ZX279133_QMG_DESC_OUT);
++		writel((eth->qmg_saved[3] &
++			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
++		       ZX279133_QMG_ENABLE_BIT |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0000),
++		       eth->base + ZX279133_QMG_WOE_OUT);
++		writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x5000) |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x5000),
++		       eth->base + ZX279133_QMG_DESC_IN);
++	} else {
++		writel((eth->qmg_saved[0] & ~ZX279133_QMG_HIGH16_MASK) |
++		       FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x5e00),
++		       eth->base + ZX279133_QMG_WOE_RED_WATERMARK);
++		writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x2bb8) |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x2fa0),
++		       eth->base + ZX279133_QMG_WATERMARK);
++		writel((eth->qmg_saved[2] &
++			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
++		       ZX279133_QMG_ENABLE_BIT |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x4e00),
++		       eth->base + ZX279133_QMG_DESC_OUT);
++		writel((eth->qmg_saved[3] &
++			~(ZX279133_QMG_ENABLE_BIT | ZX279133_QMG_LOW16_MASK)) |
++		       ZX279133_QMG_ENABLE_BIT |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x0fa0),
++		       eth->base + ZX279133_QMG_WOE_OUT);
++		writel(FIELD_PREP(ZX279133_QMG_HIGH16_MASK, 0x4000) |
++		       FIELD_PREP(ZX279133_QMG_LOW16_MASK, 0x3000),
++		       eth->base + ZX279133_QMG_DESC_IN);
++	}
+ 	writel(FIELD_PREP(ZX279133_QMG_VR_TOTAL_MASK, 70) |
+ 	       FIELD_PREP(ZX279133_QMG_VR_UP_MASK, 20) |
+ 	       FIELD_PREP(ZX279133_QMG_VR_DOWN_MASK, 50),
+@@ -444,6 +469,12 @@
+ 		} else if (q >= 360 && q < 376) {
+ 			in_guard = 0x80;
+ 			in_max = 0x0400;
++			out_max = 0x0e00;
++		} else if (zx279133_woe_tx_param_enabled() &&
++			   q >= 0x187 && q <= 0x18c) {
++			/* Stock SR7420 red_init() EXT queue thresholds (0x187..0x18c). */
++			in_guard = 0;
++			in_max = 0;
+ 			out_max = 0x0e00;
+ 		}
+ 
+@@ -836,6 +867,7 @@
+ 	if (ret)
+ 		goto err_np_reset_restore;
+ 	zx279133_greg_prepare(eth);
++	zx279133_woe_tx_pre_tm_prepare(eth);
+ 	zx279133_dma_prepare(eth);
+ 	zx279133_bmu_prepare(eth);
+ 	ret = zx279133_qmg_prepare(eth);
+@@ -874,6 +906,7 @@
+ 	zx279133_qmg_restore(eth);
+ 	zx279133_bmu_restore(eth);
+ 	zx279133_dma_restore(eth);
++	zx279133_woe_tx_pre_tm_restore(eth);
+ 	zx279133_greg_restore(eth);
+ err_np_reset_restore:
+ 	zx279133_np_reset_restore(eth);
+@@ -894,6 +927,7 @@
+ 	zx279133_qmg_restore(eth);
+ 	zx279133_bmu_restore(eth);
+ 	zx279133_dma_restore(eth);
++	zx279133_woe_tx_pre_tm_restore(eth);
+ 	zx279133_greg_restore(eth);
+ 	zx279133_np_reset_restore(eth);
+ }
+--- /dev/null
++++ b/drivers/net/ethernet/zte/zx279133-woe-tx.c
+@@ -0,0 +1,1918 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ZTE SR7420 Stage B: 5 GHz WOE TX-only hardware acceleration backend.
++ *
++ * Datapath: WAN/LAN -> ZX279133 PPU (mcode_qca9224_v2.bin) ->
++ *           WOE EXT Ring 2 (QID 0x189, Band 1) -> QCN9274 5 GHz TCL 24 -> Air.
++ * Completions return via QCN9274 WBM 128 (CC_DONE=0, RBM=5) to
++ * sr7420_woe_tx_free_buf_batch() -> IDM Band 1 Free BP Ring.
++ *
++ * Strictly TX-only: WOE RX engine and all WOE RX rings remain disabled
++ * (0x204000 bit 1 = 0, 0x205000 = 0). Disabled by default (sr7420_woe_tx_en=0).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bitmap.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/rcupdate.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include "zx279133-bp-pending.h"
++#include <linux/spinlock.h>
++#include <linux/sr7420_woe_tx.h>
++#include <linux/unaligned.h>
++
++#include "zx279133.h"
++#include "zx279133-native.h"
++
++/* Default OFF: zero behavior change unless explicitly enabled at module load. */
++static bool sr7420_woe_tx_en;
++module_param(sr7420_woe_tx_en, bool, 0444);
++MODULE_PARM_DESC(sr7420_woe_tx_en,
++		 "Enable SR7420 5 GHz WOE TX-only offload (default 0)");
++
++/* NPPT (0x19000000) WOE / IDM Band 1 verified register offsets */
++#define ZX_NPPT_EXT_MODE_REG		0x00018c
++#define ZX_NPPT_WOE_DESC_MODE_REG	0x000190
++#define ZX_NPPT_WOE_BAND_MAP_REG	0x000194
++#define ZX_WSCH_WOE_SPEND_BYTE_REG	0x02c440
++
++#define ZX_WOE_CTRL_REG			0x204000
++#define ZX_WOE_CTRL_TX_EN		BIT(0)
++#define ZX_WOE_CTRL_RX_EN		BIT(1)
++#define ZX_WOE_CTRL_GLOBAL_EN		BIT(2)
++
++#define ZX_WOE_RING2_TRIGGER_ADDR	0x204048
++#define ZX_WOE_TX_CFG0_REG		0x204070
++#define ZX_WOE_TX_CFG1_REG		0x204074
++#define ZX_WOE_TXD_CFG0_REG		0x2040c0
++#define ZX_WOE_TXD_LEN_REG		0x2040c4
++#define ZX_WOE_TXD_CONST_BASE		0x204100
++#define ZX_WOE_TXD_SEC_BASE		0x2041c0
++#define ZX_WOE_TXD_ADDR_CFG0		0x2042c0
++#define ZX_WOE_TXD_ADDR_CFG1		0x2042c4
++#define ZX_WOE_TXD_ADDR_CFG2		0x2042c8
++#define ZX_WOE_TXD_ADDR_CFG3		0x2042cc
++
++#define ZX_WOE_RING2_DMAD_BASE		0x2044e4
++#define ZX_WOE_RING2_WR_PTR		0x2044e8
++#define ZX_WOE_RING2_RD_PTR		0x2044ec
++#define ZX_WOE_RING2_DEPTH		0x2044f0
++#define ZX_WOE_RING2_TRIG_THD		0x20464c
++#define ZX_WOE_RING2_TIMEOUT_THD	0x204688
++#define ZX_WOE_TX_INT_EN_REG		0x204740
++#define ZX_WOE_TX_SER_MODE_REG		0x20474c
++#define ZX_WOE_TX_WRP_IDLE_RDY_REG	0x204750
++#define ZX_WOE_TXQM_DMAD_RING_EN_REG	0x204754
++#define ZX_WOE_EXT_QID_MAP0_REG		0x2048dc
++#define ZX_WOE_EXT_QID_MAP1_REG		0x2048e0
++#define ZX_WOE_RING_BAND_MAP_REG	0x204c20
++#define ZX_WOE_TIMEOUT_EN_REG		0x204d80
++#define ZX_WOE_TX_MISC_REG		0x204d8c
++#define ZX_WOE_RX_CTRL_REG		0x205000
++
++/* IDM Band 1 Free BP Ring registers (NPPT base 0x19000000) */
++#define ZX_IDM_BAND1_BP_DEPTH_REG	0x280444
++#define ZX_IDM_BAND1_BP_BASE_REG	0x280450
++#define ZX_IDM_BAND1_BP_MAXLEN_REG	0x28045c
++#define ZX_IDM_BAND1_BP_WR_PTR_REG	0x280468
++#define ZX_IDM_BAND1_BP_RD_PTR_REG	0x280474
++#define ZX_IDM_BAND_BP_SER_REG		0x28047c
++#define ZX_IDM_BAND1_BP_RPTR_CFG_REG	0x2804d0
++#define ZX_IDM_BAND1_BP_FIFO_LEFT_REG	0x2804dc
++#define ZX_IDM_SPECIAL_GLB_CFG_REG	0x2805c0
++
++#define SR7420_WOE_MAX_VAPS		8U
++#define SR7420_WOE_MAX_STAS		128U
++#define SR7420_WOE_HW_PORT_BASE		0x10U
++#define SR7420_WOE_TID_PER_ENTITY	8U
++#define SR7420_WOE_STA_TID_BASE		(SR7420_WOE_MAX_VAPS * SR7420_WOE_TID_PER_ENTITY)
++
++struct sr7420_woe_vap {
++	bool used;
++	bool hw_installed;
++	u8 port_id;
++	u8 vdev_id;
++	u8 pdev_id;
++	u8 pmac_id;
++	u8 pcie_slot_id;
++	u8 bank_id;
++	u16 hw_port;
++	u16 tid_addr;
++	u16 search_index;
++	u16 cache_set_num;
++	u8 bssid[ETH_ALEN];
++	struct net_device *ndev;
++};
++
++struct sr7420_woe_sta {
++	bool used;
++	bool hw_installed;
++	u8 port_id;
++	u8 vdev_id;
++	u8 pcie_slot_id;
++	u16 hw_port;
++	u16 staid;
++	u16 tid_addr;
++	u8 mac[ETH_ALEN];
++	u8 zblock;
++	u8 zcell;
++	u8 zaddr;
++};
++
++struct zx279133_woe_tx {
++	struct zx279133_eth *eth;
++	/* Always acquired inside eth->datapath_lock when both are needed. */
++	struct mutex lock;
++	/* Leaf lock for NAPI buffer reclaim (never sleeps, never calls out). */
++	spinlock_t free_lock;
++	/* Leaf lock for fnoffload VAP/STA readiness lookups. */
++	spinlock_t lookup_lock;
++
++	void __iomem *bp_ring_vaddr;
++	void __iomem *tcl_ring_vaddr;
++
++	bool radio_registered;
++	bool radio_armed;
++	bool hw_programmed;
++	bool hw_ever_programmed;
++	bool hw_desync_locked;
++	bool pre_tm_prepared;
++	u32 pre_tm_saved[6];
++	u8 pcie_slot_id;
++	u32 doorbell_paddr;
++	u16 bp_wr_ptr;
++	struct zx_bp_pending *pending;
++	struct delayed_work bp_retry;
++	u64 free_retry_runs, free_retry_ok;
++	u32 pending_high;
++	u64 free_accepted, free_pending_duplicate, free_pending_overflow;
++	bool first_full_valid;
++	u32 first_full_wr, first_full_rd, first_full_hw_wp;
++	u32 first_full_fifo, first_full_cfg, first_full_paddr, first_full_pending;
++	u32 bp_init_attempts, bp_before_rd, bp_before_fifo;
++	u32 bp_cleared_rd, bp_cleared_fifo, bp_seed_fifo;
++	int bp_init_rc;
++
++	struct sr7420_woe_vap vaps[SR7420_WOE_MAX_VAPS];
++	struct sr7420_woe_sta stas[SR7420_WOE_MAX_STAS];
++
++	u64 free_calls;
++	u64 free_ok;
++	u64 free_bad_range;
++	u64 free_bad_align;
++	u64 free_nonzero_slot_off;
++	u64 free_ring_full;
++	u64 free_inactive;
++	u64 vap_ops;
++	u64 sta_ops;
++	u64 sta_zcam_fail;
++
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *debugfs_dir;
++#endif
++};
++
++static DEFINE_MUTEX(sr7420_woe_global_lock);
++static struct zx279133_eth __rcu *sr7420_woe_eth;
++
++static inline void woe_rmw(struct zx279133_eth *eth, u32 off, u32 mask, u32 val)
++{
++	u32 reg = readl(eth->base + off);
++
++	reg = (reg & ~mask) | (val & mask);
++	writel(reg, eth->base + off);
++}
++
++static int woe_eram_write32(struct zx279133_eth *eth, u32 base_block,
++			    u32 idx, u32 val32)
++{
++	u32 data[4] = {};
++	u32 block = base_block + (idx >> 2);
++	int ret;
++
++	if (!base_block)
++		return -ENODEV;
++	ret = zx279133_native_eram_io(eth, block, data, false);
++	if (ret)
++		return ret;
++	data[idx & 3] = val32;
++	return zx279133_native_eram_io(eth, block, data, true);
++}
++
++static int woe_eram_write64(struct zx279133_eth *eth, u32 base_block,
++			    u32 idx, u32 lo, u32 hi)
++{
++	u32 data[4] = {};
++	u32 block = base_block + (idx >> 1);
++	u32 word = (idx & 1) * 2;
++	int ret;
++
++	if (!base_block)
++		return -ENODEV;
++	ret = zx279133_native_eram_io(eth, block, data, false);
++	if (ret)
++		return ret;
++	data[word] = lo;
++	data[word + 1] = hi;
++	return zx279133_native_eram_io(eth, block, data, true);
++}
++
++static int woe_eram_write128(struct zx279133_eth *eth, u32 base_block,
++			     u32 idx, const u32 data[4])
++{
++	u32 tmp[4];
++
++	if (!base_block)
++		return -ENODEV;
++	memcpy(tmp, data, sizeof(tmp));
++	return zx279133_native_eram_io(eth, base_block + idx, tmp, true);
++}
++
++/* SDT 0x64 (WifiGlobalTable, ERAM 64b x 1) */
++static int woe_se_write_global(struct zx279133_eth *eth, bool enable)
++{
++	u8 b[8] = {};
++
++	if (enable) {
++		b[7] = 0x82; /* wifi_exist=1[7], woe0_chip=0[4:3], woe1_chip=1[2:1] */
++		b[5] = 0x20; /* qid=0x10[5:1] */
++		b[4] = 0x96; /* staid_num=150 */
++		put_unaligned_le16(0x0700, b + 2); /* wifi_mtu=1792 */
++	}
++
++	return woe_eram_write64(eth, eth->se_wifi_global_base, 0,
++				get_unaligned_le32(b),
++				get_unaligned_le32(b + 4));
++}
++
++/* SDT 0x65 (WifiBssidTable, ERAM 128b x 33, index = hw_port - 0x10) */
++static int woe_se_write_bssid(struct zx279133_eth *eth,
++			      const struct sr7420_woe_vap *vap, bool enable)
++{
++	u32 data[4] = {};
++	u8 b[16] = {};
++	u32 idx = vap->hw_port - SR7420_WOE_HW_PORT_BASE;
++	int i;
++
++	if (enable) {
++		u32 woe_port = (vap->port_id + 0x31U) & 0x3fU;
++		u32 w2 = ((u32)(vap->bank_id & 0x3fU) << 15) |
++			 (woe_port << 6) |
++			 (0x10U << 1);
++
++		/* Mode-bit experiment: clear mode[4] relative to 0x92. */
++		b[15] = 0x82;
++		b[14] = ((vap->pdev_id & 3U) << 4) | ((vap->pmac_id & 3U) << 2);
++		b[13] = vap->pcie_slot_id & 3U;
++		b[12] = vap->vdev_id;
++		put_unaligned_le32(w2, b + 8);
++		put_unaligned_le16(vap->tid_addr, b + 6);
++		for (i = 0; i < ETH_ALEN; i++)
++			b[i] = vap->bssid[ETH_ALEN - 1 - i];
++		for (i = 0; i < 4; i++)
++			data[i] = get_unaligned_le32(b + 4 * i);
++	}
++
++	return woe_eram_write128(eth, eth->se_wifi_bssid_base, idx, data);
++}
++
++/* SDT 0x6a (WifiBssidExtTable, ERAM 32b x 36, index = hw_port - 0x10) */
++static int woe_se_write_bssid_ext(struct zx279133_eth *eth,
++				  const struct sr7420_woe_vap *vap, bool enable)
++{
++	u32 idx = vap->hw_port - SR7420_WOE_HW_PORT_BASE;
++	u32 val = 0;
++
++	if (enable)
++		val = (vap->search_index & 0xfffffU) |
++		      ((u32)(vap->cache_set_num & 0xfU) << 20) |
++		      BIT(31);
++
++	return woe_eram_write32(eth, eth->se_wifi_bssid_ext_base, idx, val);
++}
++
++/* SDT 0x68 (WifiSsidTable, ERAM 32b x 64, index = (port_id << 4) | (vdev_id & 0xf)) */
++static int woe_se_write_ssid(struct zx279133_eth *eth,
++			     const struct sr7420_woe_vap *vap, bool enable)
++{
++	u32 idx = ((u32)(vap->port_id & 3U) << 4) | (vap->vdev_id & 0xfU);
++	u8 b[4] = {};
++
++	if (enable) {
++		b[3] = 0xa0; /* valid=1[7], mode=1(AP)[5] */
++		b[0] = vap->hw_port & 0x3fU;
++	}
++
++	return woe_eram_write32(eth, eth->se_wifi_ssid_base, idx,
++				get_unaligned_le32(b));
++}
++
++/* SDT 0x67 (WifiTidTable, ERAM 64b x 1200, 8 consecutive entries per VAP/STA) */
++static int woe_se_write_tid_block(struct zx279133_eth *eth, u16 tid_addr,
++				  bool ba_flag, bool enable)
++{
++	u8 b[8] = {};
++	u32 lo = 0, hi = 0;
++	int t, ret;
++
++	if (enable) {
++		u32 w0 = (0x300U << 22) | (0x1b3U << 13) | (5U << 9);
++
++		b[6] = 0x10U << 3; /* idm_qid = 0x10 */
++		b[5] = (ba_flag ? BIT(1) : 0) | BIT(0); /* ba_flag, Hw_stat_en=1 */
++		b[4] = BIT(7); /* valid=1 */
++		put_unaligned_le32(w0, b);
++		lo = get_unaligned_le32(b);
++		hi = get_unaligned_le32(b + 4);
++	}
++
++	for (t = 0; t < SR7420_WOE_TID_PER_ENTITY; t++) {
++		ret = woe_eram_write64(eth, eth->se_wifi_tid_base,
++				       tid_addr + t, lo, hi);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++/* SDT 0x6e (WifiStaidTable, Hash 256b = 8 u32 ZCAM words, width=2, table_id=0) */
++static int woe_se_install_sta_hw(struct zx279133_eth *eth,
++				 struct zx279133_woe_tx *woe,
++				 struct sr7420_woe_sta *sta)
++{
++	u8 key16[16] = {};
++	u8 bytes[32] = {};
++	u32 words[8];
++	u8 *rsp = bytes + 9;
++	u8 zblock, zcell, zaddr;
++	u8 tid;
++	u32 w3;
++	int i, ret;
++
++	if (!eth->flow_offload || !eth->se_wifi_staid_tid_valid)
++		return -ENODEV;
++
++	tid = eth->se_wifi_staid_tid & 0x1fU;
++	for (i = 0; i < ETH_ALEN; i++)
++		key16[i] = sta->mac[ETH_ALEN - 1 - i];
++
++	ret = woe_se_write_tid_block(eth, sta->tid_addr, false, true);
++	if (ret)
++		return ret;
++
++	ret = zte_nppt_zcam_alloc(eth->flow_offload, key16, tid,
++				  &zblock, &zcell, &zaddr);
++	if (ret) {
++		woe_se_write_tid_block(eth, sta->tid_addr, false, false);
++		return ret;
++	}
++
++	bytes[31] = 0x80U | (2U << 5) | tid; /* valid=1, width=2(256b), table_id */
++	memcpy(bytes + 25, key16, ETH_ALEN);
++
++	w3 = ((u32)(sta->staid & 0x3fffU) << 6) | (sta->hw_port & 0x3fU);
++	put_unaligned_le32(w3, rsp + 12);
++	rsp[15] |= 0x20; /* mode=1(AP)[5]; SE HW sets hit[7] on lookup */
++	put_unaligned_le16(sta->tid_addr, rsp + 10);
++	rsp[9] = sta->vdev_id;
++	rsp[4] = sta->pcie_slot_id & 3U;
++
++	for (i = 0; i < 8; i++)
++		words[i] = get_unaligned_le32(bytes + 4 * i);
++
++	ret = zte_nppt_zcam_write(eth->flow_offload, zblock, zcell, zaddr,
++				  words, 8);
++	if (ret) {
++		zte_nppt_zcam_release(eth->flow_offload, zblock, zcell, zaddr);
++		woe_se_write_tid_block(eth, sta->tid_addr, false, false);
++		return ret;
++	}
++
++	spin_lock_bh(&woe->lookup_lock);
++	sta->zblock = zblock;
++	sta->zcell = zcell;
++	sta->zaddr = zaddr;
++	sta->hw_installed = true;
++	spin_unlock_bh(&woe->lookup_lock);
++	return 0;
++}
++
++static void woe_se_clear_sta_hw(struct zx279133_eth *eth,
++				const struct sr7420_woe_sta *sta)
++{
++	static const u32 zero8[8] = {};
++
++	if (eth->flow_offload) {
++		if (!zte_nppt_zcam_write(eth->flow_offload, sta->zblock,
++					 sta->zcell, sta->zaddr, zero8, 8))
++			zte_nppt_zcam_release(eth->flow_offload, sta->zblock,
++					      sta->zcell, sta->zaddr);
++	}
++	woe_se_write_tid_block(eth, sta->tid_addr, false, false);
++}
++
++static int woe_se_install_vap_hw(struct zx279133_eth *eth,
++				 struct zx279133_woe_tx *woe,
++				 struct sr7420_woe_vap *vap)
++{
++	int ret;
++
++	ret = woe_se_write_tid_block(eth, vap->tid_addr, true, true);
++	if (ret)
++		return ret;
++	ret = woe_se_write_bssid_ext(eth, vap, true);
++	if (ret)
++		goto err_tid;
++	ret = woe_se_write_ssid(eth, vap, true);
++	if (ret)
++		goto err_ext;
++	ret = woe_se_write_bssid(eth, vap, true);
++	if (ret)
++		goto err_ssid;
++
++	spin_lock_bh(&woe->lookup_lock);
++	vap->hw_installed = true;
++	spin_unlock_bh(&woe->lookup_lock);
++	return 0;
++
++err_ssid:
++	woe_se_write_ssid(eth, vap, false);
++err_ext:
++	woe_se_write_bssid_ext(eth, vap, false);
++err_tid:
++	woe_se_write_tid_block(eth, vap->tid_addr, true, false);
++	return ret;
++}
++
++static void woe_se_clear_vap_hw(struct zx279133_eth *eth,
++				const struct sr7420_woe_vap *vap)
++{
++	woe_se_write_bssid(eth, vap, false);
++	woe_se_write_ssid(eth, vap, false);
++	woe_se_write_bssid_ext(eth, vap, false);
++	woe_se_write_tid_block(eth, vap->tid_addr, true, false);
++}
++
++static void woe_seed_bp_ring(struct zx279133_woe_tx *woe)
++{
++	u32 i;
++
++	for (i = 0; i < SR7420_WOE_TX_BP_RING_ENTRIES; i++) {
++		u32 paddr = SR7420_WOE_TX_BP_POOL_PADDR +
++			    i * SR7420_WOE_TX_BP_SLOT_SIZE;
++
++		writel_relaxed((__force u32)cpu_to_be32(paddr),
++			       woe->bp_ring_vaddr + i * 4U);
++	}
++	wmb();
++}
++
++/* Called only before WOE activation, with datapath_lock and woe.lock held.
++ * OEM crm_reg_table[0]: word 0xb0004, mask 0x3f, shift 25.
++ * crm_idm_rst_en(1) clears (9 << 1) in that field; disable sets it.
++ */
++static int woe_bp_prepare_locked(struct zx279133_eth *eth,
++				struct zx279133_woe_tx *woe)
++{
++	const u32 rst_mask = (9U << SR7420_WOE_TX_BAND_5G) << 25;
++	u32 value;
++	int ret;
++
++	woe->bp_init_attempts++;
++	woe->bp_before_rd = readl(eth->base + ZX_IDM_BAND1_BP_RD_PTR_REG);
++	woe->bp_before_fifo = readl(eth->base + ZX_IDM_BAND1_BP_FIFO_LEFT_REG) & 0x1ffU;
++	/* Preserve pending ownership; a warm restart must not silently reseed it. */
++	if (woe->pending->count) {
++		woe->bp_init_rc = -EBUSY;
++		return -EBUSY;
++	}
++	woe_rmw(eth, ZX_IDM_BAND_BP_SER_REG, BIT(SR7420_WOE_TX_BAND_5G),
++		BIT(SR7420_WOE_TX_BAND_5G));
++	woe_rmw(eth, 0x2c0010, rst_mask, 0);
++	readl(eth->base + 0x2c0010);
++	ret = readl_poll_timeout(eth->base + ZX_IDM_BAND1_BP_FIFO_LEFT_REG,
++				value, !(value & 0x1ffU), 1000, 1000000);
++	woe->bp_cleared_fifo = value & 0x1ffU;
++	/* Always release the reset; keep SER asserted on any failure. */
++	woe_rmw(eth, 0x2c0010, rst_mask, rst_mask);
++	readl(eth->base + 0x2c0010);
++	if (ret)
++		goto out;
++
++	writel(SR7420_WOE_TX_BP_RING_PADDR, eth->base + ZX_IDM_BAND1_BP_BASE_REG);
++	woe_rmw(eth, ZX_IDM_BAND1_BP_DEPTH_REG, GENMASK(31, 21),
++		(((SR7420_WOE_TX_BP_RING_ENTRIES >> 12) - 1U) << 21));
++	woe_rmw(eth, ZX_IDM_BAND1_BP_MAXLEN_REG, GENMASK(15, 0),
++		SR7420_WOE_TX_BP_SLOT_SIZE);
++	woe_rmw(eth, ZX_IDM_BAND1_BP_RPTR_CFG_REG, 0x1ffffU, BIT(16));
++	readl(eth->base + ZX_IDM_BAND1_BP_RPTR_CFG_REG);
++	woe_rmw(eth, ZX_IDM_BAND1_BP_RPTR_CFG_REG, 0x1ffffU, 0);
++	ret = readl_poll_timeout(eth->base + ZX_IDM_BAND1_BP_RD_PTR_REG,
++				value, !(value & (SR7420_WOE_TX_BP_RING_ENTRIES - 1U)),
++				10, 10000);
++	woe->bp_cleared_rd = value;
++	if (ret)
++		goto out;
++	/* Seed only after both FIFO and RD are known, while prefetch is held. */
++	woe_seed_bp_ring(woe);
++	writel(SR7420_WOE_TX_BP_RING_ENTRIES - 1U,
++	       eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG);
++	readl(eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG);
++	woe->bp_seed_fifo = readl(eth->base + ZX_IDM_BAND1_BP_FIFO_LEFT_REG) & 0x1ffU;
++	if (woe->bp_seed_fifo) {
++		ret = -EIO;
++		goto out;
++	}
++	woe_rmw(eth, ZX_IDM_BAND_BP_SER_REG, BIT(SR7420_WOE_TX_BAND_5G), 0);
++	readl(eth->base + ZX_IDM_BAND_BP_SER_REG);
++out:
++	woe->bp_init_rc = ret;
++	if (ret)
++		dev_err(eth->dev, "WOE BP init stopped: rc=%d fifo=%u rd=%u\n",
++			ret, woe->bp_cleared_fifo, woe->bp_cleared_rd);
++	return ret;
++}
++
++static unsigned int woe_bp_flush_locked(struct zx279133_woe_tx *woe,
++				       unsigned int budget);
++
++/* No mutex is taken by the worker: stop disables under free_lock, then
++ * cancel_delayed_work_sync() waits before clocks/mappings can be removed.
++ */
++static void woe_bp_retry_work(struct work_struct *work)
++{
++	struct zx279133_woe_tx *woe =
++		container_of(to_delayed_work(work), struct zx279133_woe_tx, bp_retry);
++	unsigned long flags;
++
++	spin_lock_irqsave(&woe->free_lock, flags);
++	if (woe->hw_programmed && woe->bp_ring_vaddr) {
++		woe->free_retry_runs++;
++		woe->free_retry_ok += woe_bp_flush_locked(woe, 256);
++		if (woe->pending->count)
++			mod_delayed_work(system_wq, &woe->bp_retry,
++					 msecs_to_jiffies(10));
++	}
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++}
++
++/* Caller holds the lifecycle mutexes; the worker never takes those locks. */
++static void woe_bp_stop_retry(struct zx279133_woe_tx *woe)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&woe->free_lock, flags);
++	WRITE_ONCE(woe->hw_programmed, false);
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++	cancel_delayed_work_sync(&woe->bp_retry);
++}
++
++/* Caller holds eth->datapath_lock and woe->lock; eth->hardware_prepared == true. */
++static int woe_hw_program_locked(struct zx279133_eth *eth,
++				 struct zx279133_woe_tx *woe)
++{
++	static const u8 sec_sel[11] = {
++		0x48, 0x42, 0x00, 0x00, 0x44, 0x47,
++		0x00, 0x4d, 0x4c, 0x4b, 0x4a
++	};
++	unsigned long flags;
++	u32 i;
++	int ret;
++
++	if (!woe->radio_registered || !woe->bp_ring_vaddr || !woe->tcl_ring_vaddr)
++		return -ENODEV;
++	if (woe->hw_desync_locked) {
++		dev_warn(eth->dev,
++			 "WOE TX: skipping re-arm after NPU reset; reload ath12k to resync TCL 24\n");
++		return -EBUSY;
++	}
++
++	/* 1. Disable WOE TX & RX before configuration (RX stays permanently 0). */
++	writel(0, eth->base + ZX_WOE_CTRL_REG);
++	writel(0, eth->base + ZX_WOE_RX_CTRL_REG);
++
++	/* 2. EXT mode (0x18c/0x190/0x2c440/0x2805c0) is already initialized
++	 * before QMG_RAM_REQ in zx279133_woe_tx_pre_tm_prepare(); never flip
++	 * 0x18c/0x190 on a live QMG. Program WOE TX CFG1 and EXT QID map here.
++	 */
++	woe_rmw(eth, ZX_WOE_TX_CFG1_REG, BIT(2), 0);
++	writel((0x187U << 0) | (0x188U << 9) | (0x189U << 18),
++	       eth->base + ZX_WOE_EXT_QID_MAP0_REG);
++	writel((0x18aU << 0) | (0x18bU << 9) | (0x18cU << 18),
++	       eth->base + ZX_WOE_EXT_QID_MAP1_REG);
++
++	/* 3. QCN9224/QCN9274 hal_tcl_data_cmd (32B) 11-section synthesis. */
++	woe_rmw(eth, ZX_WOE_TX_CFG0_REG, BIT(6), 0);
++	woe_rmw(eth, ZX_WOE_TXD_LEN_REG, GENMASK(7, 0),
++		SR7420_WOE_TX_TCL_RING_ENTRY_SIZE);
++	woe_rmw(eth, ZX_WOE_TX_CFG1_REG, GENMASK(1, 0), 0);
++	for (i = 0; i < 8; i++)
++		writel(0, eth->base + ZX_WOE_TXD_CONST_BASE + 4U * i);
++	for (i = 0; i < ARRAY_SIZE(sec_sel); i++)
++		writel((u32)sec_sel[i] << 25,
++		       eth->base + ZX_WOE_TXD_SEC_BASE + 4U * i);
++	writel(0x00000801U, eth->base + ZX_WOE_TXD_ADDR_CFG0);
++	writel(0, eth->base + ZX_WOE_TXD_ADDR_CFG1);
++	writel(0, eth->base + ZX_WOE_TXD_ADDR_CFG2);
++	writel(0, eth->base + ZX_WOE_TXD_ADDR_CFG3);
++	woe_rmw(eth, ZX_WOE_TXD_CFG0_REG, GENMASK(6, 0), 0x20U);
++	woe_rmw(eth, ZX_WOE_TX_MISC_REG,
++		GENMASK(22, 14) | GENMASK(31, 23),
++		(3U << 14) | (3U << 23));
++
++	/* 4. Hold prefetch, clear the OEM Band1 FIFO/reset pair, then seed. */
++	ret = woe_bp_prepare_locked(eth, woe);
++	if (ret)
++		return ret;
++
++	/* 5. WOE Ring 2 (5 GHz, Band 1) -> QCN9274 TCL 24 HP doorbell. */
++	woe_rmw(eth, ZX_NPPT_WOE_BAND_MAP_REG, GENMASK(9, 8),
++		SR7420_WOE_TX_BAND_5G << 8);
++	woe_rmw(eth, ZX_WOE_RING_BAND_MAP_REG, GENMASK(5, 4),
++		SR7420_WOE_TX_BAND_5G << 4);
++	writel(woe->doorbell_paddr, eth->base + ZX_WOE_RING2_TRIGGER_ADDR);
++	woe_rmw(eth, ZX_WOE_TX_CFG0_REG, BIT(SR7420_WOE_TX_RING_5G), 0);
++	memset_io(woe->tcl_ring_vaddr, 0, SR7420_WOE_TX_TCL_RING_SIZE);
++	wmb();
++	writel(SR7420_WOE_TX_TCL_RING_PADDR, eth->base + ZX_WOE_RING2_DMAD_BASE);
++	writel(0, eth->base + ZX_WOE_RING2_RD_PTR);
++	writel(SR7420_WOE_TX_TCL_RING_ENTRIES, eth->base + ZX_WOE_RING2_DEPTH);
++	writel(0x40U, eth->base + ZX_WOE_RING2_TRIG_THD);
++	writel(0x14U, eth->base + ZX_WOE_RING2_TIMEOUT_THD);
++	woe_rmw(eth, ZX_WOE_TIMEOUT_EN_REG, BIT(3), BIT(3));
++	writel(0, eth->base + ZX_WOE_TX_INT_EN_REG);
++	woe_rmw(eth, ZX_WOE_TX_SER_MODE_REG, BIT(SR7420_WOE_TX_RING_5G), 0);
++	/* Clear stale warm-handover enable bits for Rings 0..5; enable only Ring 2. */
++	woe_rmw(eth, ZX_WOE_TXQM_DMAD_RING_EN_REG,
++		GENMASK(5, 0), BIT(SR7420_WOE_TX_RING_5G));
++
++	/* 6. SE WifiGlobalTable (SDT 0x64). */
++	ret = woe_se_write_global(eth, true);
++	if (ret) {
++		dev_err(eth->dev, "WOE TX: SDT 0x64 global table write failed: %d\n",
++			ret);
++		writel(0, eth->base + ZX_WOE_CTRL_REG);
++		return ret;
++	}
++
++	/* 7. TX-Only enable: bit 0 (tx_enable) + bit 2 (enable), bit 1 (rx_enable) = 0. */
++	writel(ZX_WOE_CTRL_TX_EN | ZX_WOE_CTRL_GLOBAL_EN,
++	       eth->base + ZX_WOE_CTRL_REG);
++	readl(eth->base + ZX_WOE_CTRL_REG);
++
++	spin_lock_irqsave(&woe->free_lock, flags);
++	woe->bp_wr_ptr = SR7420_WOE_TX_BP_RING_ENTRIES - 1U;
++	WRITE_ONCE(woe->hw_programmed, true);
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++
++	woe->hw_ever_programmed = true;
++
++	/* Replay any tracked VAPs and STAs registered prior to NPU prepare. */
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		if (woe->vaps[i].used && !woe->vaps[i].hw_installed) {
++			ret = woe_se_install_vap_hw(eth, woe, &woe->vaps[i]);
++			if (ret)
++				dev_warn(eth->dev,
++					 "WOE TX: replay VAP vdev=%u failed: %d\n",
++					 woe->vaps[i].vdev_id, ret);
++		}
++	}
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		if (woe->stas[i].used && !woe->stas[i].hw_installed) {
++			ret = woe_se_install_sta_hw(eth, woe, &woe->stas[i]);
++			if (ret) {
++				woe->sta_zcam_fail++;
++				dev_warn(eth->dev,
++					 "WOE TX: replay STA %pM failed: %d\n",
++					 woe->stas[i].mac, ret);
++			}
++		}
++	}
++
++	dev_info(eth->dev,
++		 "WOE TX-only enabled: Ring 2 (Band 1) DMAD=%#x TP=%#x DB=%#x BP=%#x\n",
++		 SR7420_WOE_TX_TCL_RING_PADDR, SR7420_WOE_TX_TCL_TP_PADDR,
++		 woe->doorbell_paddr, SR7420_WOE_TX_BP_RING_PADDR);
++	return 0;
++}
++
++/* Caller holds eth->datapath_lock and woe->lock; clocks still enabled if hw_programmed. */
++static void woe_hw_quiesce_locked(struct zx279133_eth *eth,
++				  struct zx279133_woe_tx *woe,
++				  bool lock_desync)
++{
++	DECLARE_BITMAP(sta_hw, SR7420_WOE_MAX_STAS);
++	DECLARE_BITMAP(vap_hw, SR7420_WOE_MAX_VAPS);
++	unsigned long flags;
++	u32 reg = 0;
++	u32 i;
++	int ret;
++
++	spin_lock_irqsave(&woe->free_lock, flags);
++	if (!woe->hw_programmed) {
++		spin_unlock_irqrestore(&woe->free_lock, flags);
++		cancel_delayed_work_sync(&woe->bp_retry);
++		return;
++	}
++	WRITE_ONCE(woe->hw_programmed, false);
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++	cancel_delayed_work_sync(&woe->bp_retry);
++
++	bitmap_zero(sta_hw, SR7420_WOE_MAX_STAS);
++	bitmap_zero(vap_hw, SR7420_WOE_MAX_VAPS);
++
++	/* Mark STAs/VAPs unready for fnoffload immediately, capturing exact HW ownership. */
++	spin_lock_bh(&woe->lookup_lock);
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		if (woe->stas[i].used && woe->stas[i].hw_installed) {
++			__set_bit(i, sta_hw);
++			woe->stas[i].hw_installed = false;
++		}
++	}
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		if (woe->vaps[i].used && woe->vaps[i].hw_installed) {
++			__set_bit(i, vap_hw);
++			woe->vaps[i].hw_installed = false;
++		}
++	}
++	spin_unlock_bh(&woe->lookup_lock);
++
++	/* Clear only actually-installed SE hardware entries while clocks remain live. */
++	for_each_set_bit(i, sta_hw, SR7420_WOE_MAX_STAS)
++		woe_se_clear_sta_hw(eth, &woe->stas[i]);
++	for_each_set_bit(i, vap_hw, SR7420_WOE_MAX_VAPS)
++		woe_se_clear_vap_hw(eth, &woe->vaps[i]);
++	woe_se_write_global(eth, false);
++
++	/* Stock quiesce sequence: ser_mode=1, ring_en=0, tx_enable=0, wait idle_rdy. */
++	woe_rmw(eth, ZX_WOE_TX_SER_MODE_REG,
++		BIT(SR7420_WOE_TX_RING_5G), BIT(SR7420_WOE_TX_RING_5G));
++	woe_rmw(eth, ZX_WOE_TXQM_DMAD_RING_EN_REG,
++		BIT(SR7420_WOE_TX_RING_5G), 0);
++	woe_rmw(eth, ZX_WOE_CTRL_REG, ZX_WOE_CTRL_TX_EN, 0);
++
++	ret = readl_poll_timeout_atomic(eth->base + ZX_WOE_TX_WRP_IDLE_RDY_REG,
++					reg, reg & BIT(SR7420_WOE_TX_RING_5G),
++					100, 50000);
++	if (ret)
++		dev_warn(eth->dev,
++			 "WOE TX quiesce: Ring 2 idle_rdy timeout (reg=%#x wr=%u rd=%u)\n",
++			 reg, readl(eth->base + ZX_WOE_RING2_WR_PTR),
++			 readl(eth->base + ZX_WOE_RING2_RD_PTR));
++
++	writel(0, eth->base + ZX_WOE_CTRL_REG);
++	woe_rmw(eth, ZX_WOE_TX_SER_MODE_REG, BIT(SR7420_WOE_TX_RING_5G), 0);
++	readl(eth->base + ZX_WOE_CTRL_REG);
++
++	if (lock_desync && woe->radio_registered)
++		woe->hw_desync_locked = true;
++}
++
++bool zx279133_woe_tx_param_enabled(void)
++{
++	return sr7420_woe_tx_en;
++}
++
++/* Must run in zx279133_tm_prepare() BEFORE zx279133_qmg_prepare() / QMG_RAM_REQ,
++ * matching stock tm_initial() -> woe_pre_init() -> np_tm_init().
++ */
++void zx279133_woe_tx_pre_tm_prepare(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++
++	if (!sr7420_woe_tx_en || !woe)
++		return;
++
++	woe->pre_tm_saved[0] = readl(eth->base + ZX_NPPT_EXT_MODE_REG);
++	woe->pre_tm_saved[1] = readl(eth->base + ZX_NPPT_WOE_DESC_MODE_REG);
++	woe->pre_tm_saved[2] = readl(eth->base + ZX_WSCH_WOE_SPEND_BYTE_REG);
++	woe->pre_tm_saved[3] = readl(eth->base + ZX_WOE_EXT_QID_MAP0_REG);
++	woe->pre_tm_saved[4] = readl(eth->base + ZX_WOE_EXT_QID_MAP1_REG);
++	woe->pre_tm_saved[5] = readl(eth->base + ZX_IDM_SPECIAL_GLB_CFG_REG);
++
++	writel(0, eth->base + ZX_WOE_CTRL_REG);
++	writel(0, eth->base + ZX_WOE_RX_CTRL_REG);
++	woe_rmw(eth, ZX_NPPT_EXT_MODE_REG, BIT(0), BIT(0));
++	woe_rmw(eth, ZX_NPPT_WOE_DESC_MODE_REG, GENMASK(2, 0), 1U);
++	woe_rmw(eth, ZX_WSCH_WOE_SPEND_BYTE_REG, GENMASK(15, 8), 0);
++	writel((0x187U << 0) | (0x188U << 9) | (0x189U << 18),
++	       eth->base + ZX_WOE_EXT_QID_MAP0_REG);
++	writel((0x18aU << 0) | (0x18bU << 9) | (0x18cU << 18),
++	       eth->base + ZX_WOE_EXT_QID_MAP1_REG);
++	writel(7U, eth->base + ZX_IDM_SPECIAL_GLB_CFG_REG);
++	woe->pre_tm_prepared = true;
++}
++
++void zx279133_woe_tx_pre_tm_restore(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++
++	if (!woe || !woe->pre_tm_prepared)
++		return;
++
++	writel(woe->pre_tm_saved[5], eth->base + ZX_IDM_SPECIAL_GLB_CFG_REG);
++	writel(woe->pre_tm_saved[4], eth->base + ZX_WOE_EXT_QID_MAP1_REG);
++	writel(woe->pre_tm_saved[3], eth->base + ZX_WOE_EXT_QID_MAP0_REG);
++	writel(woe->pre_tm_saved[2], eth->base + ZX_WSCH_WOE_SPEND_BYTE_REG);
++	writel(woe->pre_tm_saved[1], eth->base + ZX_NPPT_WOE_DESC_MODE_REG);
++	writel(woe->pre_tm_saved[0], eth->base + ZX_NPPT_EXT_MODE_REG);
++	woe->pre_tm_prepared = false;
++}
++
++bool sr7420_woe_tx_enabled(void)
++{
++	struct zx279133_eth *eth;
++	bool ready = false;
++
++	if (!sr7420_woe_tx_en)
++		return false;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (eth && eth->woe_tx)
++		ready = true;
++	mutex_unlock(&sr7420_woe_global_lock);
++	return ready;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_enabled);
++
++int sr7420_woe_tx_register_radio(const struct sr7420_woe_tx_radio_cfg *cfg,
++				 struct sr7420_woe_tx_ring_info *out)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	void __iomem *bp_vaddr = NULL;
++	void __iomem *tcl_vaddr = NULL;
++	int ret = 0;
++
++	if (!sr7420_woe_tx_en)
++		return -EOPNOTSUPP;
++	if (!cfg || !out)
++		return -EINVAL;
++	if (cfg->port_id != SR7420_WOE_TX_PORT_5G ||
++	    cfg->pcie_slot_id != SR7420_WOE_TX_PCIE_SLOT_5G ||
++	    cfg->tcl_hp_doorbell_paddr != SR7420_WOE_TX_EXPECTED_DOORBELL ||
++	    cfg->tcl_ring_entries != SR7420_WOE_TX_TCL_RING_ENTRIES)
++		return -EINVAL;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return -ENODEV;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&woe->lock);
++
++	if (woe->radio_registered || woe->pending->count) {
++		if (woe->pending->count)
++			dev_warn(eth->dev, "WOE BP pending generation requires full backend reload (%u held)\n",
++				 woe->pending->count);
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++
++	bp_vaddr = ioremap_wc(SR7420_WOE_TX_BP_RING_PADDR,
++			      SR7420_WOE_TX_BP_RING_SIZE);
++	if (!bp_vaddr) {
++		ret = -ENOMEM;
++		goto out_unlock;
++	}
++	tcl_vaddr = ioremap_wc(SR7420_WOE_TX_TCL_RING_PADDR,
++			       SR7420_WOE_TX_TCL_RING_SIZE);
++	if (!tcl_vaddr) {
++		iounmap(bp_vaddr);
++		ret = -ENOMEM;
++		goto out_unlock;
++	}
++
++	memset_io(tcl_vaddr, 0, SR7420_WOE_TX_TCL_RING_SIZE);
++	wmb();
++
++	woe->bp_ring_vaddr = bp_vaddr;
++	woe->tcl_ring_vaddr = tcl_vaddr;
++	woe->pcie_slot_id = cfg->pcie_slot_id;
++	woe->doorbell_paddr = cfg->tcl_hp_doorbell_paddr;
++	woe->hw_desync_locked = false;
++	woe->radio_armed = false;
++	woe->radio_registered = true;
++
++	/* Seeding is deferred until SER/reset has emptied the hardware FIFO. */
++	dev_info(eth->dev,
++		 "WOE TX: 5 GHz radio registered (rings mapped, waiting for TCL24/WBM128 activation)\n");
++
++	out->tcl_ring_paddr = SR7420_WOE_TX_TCL_RING_PADDR;
++	out->tcl_ring_vaddr = tcl_vaddr;
++	out->tcl_ring_entries = SR7420_WOE_TX_TCL_RING_ENTRIES;
++	out->tcl_tp_paddr = SR7420_WOE_TX_TCL_TP_PADDR;
++
++out_unlock:
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_register_radio);
++
++int sr7420_woe_tx_activate_radio(u8 port_id)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	int ret = 0;
++
++	if (!sr7420_woe_tx_en)
++		return -EOPNOTSUPP;
++	if (port_id != SR7420_WOE_TX_PORT_5G)
++		return -EINVAL;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return -ENODEV;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&woe->lock);
++
++	if (!woe->radio_registered) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	woe->radio_armed = true;
++	if (eth->hardware_prepared && !READ_ONCE(woe->hw_programmed)) {
++		ret = woe_hw_program_locked(eth, woe);
++		if (ret)
++			woe->radio_armed = false;
++	} else if (!eth->hardware_prepared) {
++		dev_info(eth->dev,
++			 "WOE TX: 5 GHz radio armed; deferring MMIO enable until NPU prepare\n");
++	}
++
++out_unlock:
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_activate_radio);
++
++void sr7420_woe_tx_unregister_radio(u8 port_id)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	void __iomem *bp_vaddr = NULL;
++	void __iomem *tcl_vaddr = NULL;
++	unsigned long flags;
++
++	if (port_id != SR7420_WOE_TX_PORT_5G)
++		return;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	/* Flush any active fnoffload flows referencing Wi-Fi before quiescing WOE. */
++	if (eth->hardware_prepared)
++		zx279133_flow_offload_flush(eth);
++
++	mutex_lock(&woe->lock);
++	if (woe->radio_registered) {
++		if (eth->hardware_prepared)
++			woe_hw_quiesce_locked(eth, woe, false);
++
++		woe_bp_stop_retry(woe);
++		spin_lock_irqsave(&woe->free_lock, flags);
++		bp_vaddr = woe->bp_ring_vaddr;
++		tcl_vaddr = woe->tcl_ring_vaddr;
++		woe->bp_ring_vaddr = NULL;
++		woe->tcl_ring_vaddr = NULL;
++		spin_unlock_irqrestore(&woe->free_lock, flags);
++
++		spin_lock_bh(&woe->lookup_lock);
++		memset(woe->stas, 0, sizeof(woe->stas));
++		memset(woe->vaps, 0, sizeof(woe->vaps));
++		spin_unlock_bh(&woe->lookup_lock);
++
++		woe->radio_armed = false;
++		woe->radio_registered = false;
++		woe->hw_desync_locked = false;
++	}
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++
++	if (tcl_vaddr)
++		iounmap(tcl_vaddr);
++	if (bp_vaddr)
++		iounmap(bp_vaddr);
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_unregister_radio);
++
++int sr7420_woe_tx_set_vap(const struct sr7420_woe_tx_vap_cfg *cfg)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	struct sr7420_woe_vap *vap = NULL;
++	int slot = -1;
++	int i, ret = 0;
++
++	if (!sr7420_woe_tx_en || !cfg || cfg->port_id != SR7420_WOE_TX_PORT_5G)
++		return -EINVAL;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return -ENODEV;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&woe->lock);
++
++	if (!woe->radio_registered) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		if (woe->vaps[i].used && woe->vaps[i].vdev_id == cfg->vdev_id) {
++			slot = i;
++			break;
++		}
++		if (!woe->vaps[i].used && slot < 0)
++			slot = i;
++	}
++	if (slot < 0) {
++		ret = -ENOSPC;
++		goto out_unlock;
++	}
++
++	vap = &woe->vaps[slot];
++	spin_lock_bh(&woe->lookup_lock);
++	vap->used = true;
++	vap->hw_installed = false;
++	vap->port_id = cfg->port_id;
++	vap->vdev_id = cfg->vdev_id;
++	vap->pdev_id = cfg->pdev_id;
++	vap->pmac_id = cfg->pmac_id;
++	vap->pcie_slot_id = woe->pcie_slot_id;
++	vap->bank_id = cfg->bank_id;
++	vap->hw_port = SR7420_WOE_HW_PORT_BASE + slot;
++	vap->tid_addr = slot * SR7420_WOE_TID_PER_ENTITY;
++	vap->search_index = cfg->search_index;
++	vap->cache_set_num = cfg->cache_set_num;
++	ether_addr_copy(vap->bssid, cfg->bssid);
++	vap->ndev = cfg->ndev;
++	spin_unlock_bh(&woe->lookup_lock);
++
++	if (eth->hardware_prepared && READ_ONCE(woe->hw_programmed)) {
++		ret = woe_se_install_vap_hw(eth, woe, vap);
++		if (ret) {
++			spin_lock_bh(&woe->lookup_lock);
++			memset(vap, 0, sizeof(*vap));
++			spin_unlock_bh(&woe->lookup_lock);
++			goto out_unlock;
++		}
++	}
++
++	woe->vap_ops++;
++	dev_info(eth->dev,
++		 "WOE TX: VAP registered vdev=%u hw_port=%#x bank=%u bssid=%pM dev=%s search=%#x/%u\n",
++		 vap->vdev_id, vap->hw_port, vap->bank_id, vap->bssid,
++		 vap->ndev ? netdev_name(vap->ndev) : "none",
++		 vap->search_index, vap->cache_set_num);
++
++out_unlock:
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_set_vap);
++
++void sr7420_woe_tx_del_vap(u8 port_id, u8 vdev_id)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	int i;
++
++	if (port_id != SR7420_WOE_TX_PORT_5G)
++		return;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	if (eth->hardware_prepared)
++		zx279133_flow_offload_flush(eth);
++
++	mutex_lock(&woe->lock);
++	/* Remove any STAs still attached to this vdev first. */
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		bool was_hw;
++
++		if (!woe->stas[i].used || woe->stas[i].vdev_id != vdev_id)
++			continue;
++		spin_lock_bh(&woe->lookup_lock);
++		was_hw = woe->stas[i].hw_installed;
++		woe->stas[i].hw_installed = false;
++		spin_unlock_bh(&woe->lookup_lock);
++		if (was_hw && eth->hardware_prepared && READ_ONCE(woe->hw_programmed))
++			woe_se_clear_sta_hw(eth, &woe->stas[i]);
++		spin_lock_bh(&woe->lookup_lock);
++		memset(&woe->stas[i], 0, sizeof(woe->stas[i]));
++		spin_unlock_bh(&woe->lookup_lock);
++	}
++
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		bool was_hw;
++
++		if (!woe->vaps[i].used || woe->vaps[i].vdev_id != vdev_id)
++			continue;
++		spin_lock_bh(&woe->lookup_lock);
++		was_hw = woe->vaps[i].hw_installed;
++		woe->vaps[i].hw_installed = false;
++		spin_unlock_bh(&woe->lookup_lock);
++		if (was_hw && eth->hardware_prepared && READ_ONCE(woe->hw_programmed))
++			woe_se_clear_vap_hw(eth, &woe->vaps[i]);
++		spin_lock_bh(&woe->lookup_lock);
++		memset(&woe->vaps[i], 0, sizeof(woe->vaps[i]));
++		spin_unlock_bh(&woe->lookup_lock);
++		woe->vap_ops++;
++		break;
++	}
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_del_vap);
++
++int sr7420_woe_tx_set_sta(const struct sr7420_woe_tx_sta_cfg *cfg)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	int attempt, i, slot, vap_idx;
++	int ret = 0;
++
++	if (!sr7420_woe_tx_en || !cfg || cfg->port_id != SR7420_WOE_TX_PORT_5G ||
++	    !is_valid_ether_addr(cfg->mac))
++		return -EINVAL;
++
++	for (attempt = 0; attempt < 20; attempt++) {
++		bool was_hw = false;
++
++		mutex_lock(&sr7420_woe_global_lock);
++		eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++		if (!eth || !eth->woe_tx) {
++			mutex_unlock(&sr7420_woe_global_lock);
++			return -ENODEV;
++		}
++		woe = eth->woe_tx;
++
++		mutex_lock(&eth->datapath_lock);
++		mutex_lock(&woe->lock);
++
++		if (!woe->radio_registered) {
++			ret = -ENODEV;
++			goto out_unlock;
++		}
++
++		vap_idx = -1;
++		for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++			if (woe->vaps[i].used &&
++			    woe->vaps[i].vdev_id == cfg->vdev_id) {
++				vap_idx = i;
++				break;
++			}
++		}
++		if (vap_idx < 0) {
++			ret = -ENOENT;
++			goto out_unlock;
++		}
++
++		slot = -1;
++		for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++			if (woe->stas[i].used &&
++			    ether_addr_equal(woe->stas[i].mac, cfg->mac)) {
++				slot = i;
++				break;
++			}
++			if (!woe->stas[i].used && slot < 0)
++				slot = i;
++		}
++		if (slot < 0) {
++			ret = -ENOSPC;
++			goto out_unlock;
++		}
++
++		spin_lock_bh(&woe->lookup_lock);
++		if (woe->stas[slot].used && woe->stas[slot].hw_installed) {
++			was_hw = true;
++			woe->stas[slot].hw_installed = false;
++		}
++		spin_unlock_bh(&woe->lookup_lock);
++
++		if (was_hw && eth->hardware_prepared && READ_ONCE(woe->hw_programmed))
++			woe_se_clear_sta_hw(eth, &woe->stas[slot]);
++
++		spin_lock_bh(&woe->lookup_lock);
++		woe->stas[slot].used = true;
++		woe->stas[slot].hw_installed = false;
++		woe->stas[slot].port_id = cfg->port_id;
++		woe->stas[slot].vdev_id = cfg->vdev_id;
++		woe->stas[slot].pcie_slot_id = woe->pcie_slot_id;
++		woe->stas[slot].hw_port = woe->vaps[vap_idx].hw_port;
++		woe->stas[slot].staid = cfg->staid;
++		woe->stas[slot].tid_addr = SR7420_WOE_STA_TID_BASE +
++					   slot * SR7420_WOE_TID_PER_ENTITY;
++		ether_addr_copy(woe->stas[slot].mac, cfg->mac);
++		spin_unlock_bh(&woe->lookup_lock);
++
++		ret = 0;
++		if (eth->hardware_prepared && READ_ONCE(woe->hw_programmed)) {
++			ret = woe_se_install_sta_hw(eth, woe, &woe->stas[slot]);
++			if (ret) {
++				spin_lock_bh(&woe->lookup_lock);
++				memset(&woe->stas[slot], 0,
++				       sizeof(woe->stas[slot]));
++				spin_unlock_bh(&woe->lookup_lock);
++				if (ret != -EAGAIN)
++					woe->sta_zcam_fail++;
++				goto out_unlock;
++			}
++		}
++
++		woe->sta_ops++;
++		dev_info(eth->dev,
++			 "WOE TX: STA registered %pM vdev=%u hw_port=%#x staid=%u tid=%u hw=%u\n",
++			 woe->stas[slot].mac, woe->stas[slot].vdev_id,
++			 woe->stas[slot].hw_port, woe->stas[slot].staid,
++			 woe->stas[slot].tid_addr, woe->stas[slot].hw_installed);
++
++out_unlock:
++		mutex_unlock(&woe->lock);
++		mutex_unlock(&eth->datapath_lock);
++		mutex_unlock(&sr7420_woe_global_lock);
++
++		if (ret != -EAGAIN)
++			return ret;
++		msleep(10);
++	}
++
++	return -EAGAIN;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_set_sta);
++
++void sr7420_woe_tx_del_sta(u8 port_id, u8 vdev_id, const u8 *mac)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	int i;
++
++	if (port_id != SR7420_WOE_TX_PORT_5G || !mac)
++		return;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	eth = rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock));
++	if (!eth || !eth->woe_tx) {
++		mutex_unlock(&sr7420_woe_global_lock);
++		return;
++	}
++	woe = eth->woe_tx;
++
++	mutex_lock(&eth->datapath_lock);
++	if (eth->hardware_prepared)
++		zx279133_flow_offload_flush(eth);
++
++	mutex_lock(&woe->lock);
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		bool was_hw;
++
++		if (!woe->stas[i].used || woe->stas[i].vdev_id != vdev_id ||
++		    !ether_addr_equal(woe->stas[i].mac, mac))
++			continue;
++		spin_lock_bh(&woe->lookup_lock);
++		was_hw = woe->stas[i].hw_installed;
++		woe->stas[i].hw_installed = false;
++		spin_unlock_bh(&woe->lookup_lock);
++		if (was_hw && eth->hardware_prepared && READ_ONCE(woe->hw_programmed))
++			woe_se_clear_sta_hw(eth, &woe->stas[i]);
++		spin_lock_bh(&woe->lookup_lock);
++		memset(&woe->stas[i], 0, sizeof(woe->stas[i]));
++		spin_unlock_bh(&woe->lookup_lock);
++		woe->sta_ops++;
++		break;
++	}
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_del_sta);
++
++/* Leaf free_lock held. Publications are bounded; never overwrite on full. */
++static unsigned int woe_bp_flush_locked(struct zx279133_woe_tx *woe,
++				       unsigned int budget)
++{
++	struct zx279133_eth *eth = woe->eth;
++	u32 rd_raw, rd, wr = woe->bp_wr_ptr, next, paddr;
++	unsigned int done = 0;
++
++	if (!woe->pending->count)
++		return 0;
++	rd_raw = readl(eth->base + ZX_IDM_BAND1_BP_RD_PTR_REG);
++	rd = rd_raw & (SR7420_WOE_TX_BP_RING_ENTRIES - 1U);
++	while (woe->pending->count && done < budget) {
++		paddr = SR7420_WOE_TX_BP_POOL_PADDR +
++			(zx_bp_pending_front(woe->pending) << 11);
++		if (!zx_bp_ring_next(wr, rd, &next)) {
++			rd_raw = readl(eth->base + ZX_IDM_BAND1_BP_RD_PTR_REG);
++			rd = rd_raw & (SR7420_WOE_TX_BP_RING_ENTRIES - 1U);
++			if (!zx_bp_ring_next(wr, rd, &next)) {
++				woe->free_ring_full++;
++				if (!woe->first_full_valid) {
++					woe->first_full_wr = wr;
++					woe->first_full_rd = rd_raw;
++					woe->first_full_hw_wp = readl(eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG);
++					woe->first_full_fifo = readl(eth->base + ZX_IDM_BAND1_BP_FIFO_LEFT_REG);
++					woe->first_full_cfg = readl(eth->base + ZX_IDM_BAND1_BP_RPTR_CFG_REG);
++					woe->first_full_paddr = paddr;
++					woe->first_full_pending = woe->pending->count;
++					woe->first_full_valid = true;
++				}
++				break;
++			}
++		}
++		writel_relaxed((__force u32)cpu_to_be32(paddr),
++			       woe->bp_ring_vaddr + next * 4U);
++		wr = next;
++		zx_bp_pending_pop(woe->pending);
++		done++;
++	}
++	if (done) {
++		wmb();
++		writel(wr, eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG);
++		readl(eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG);
++		woe->bp_wr_ptr = wr;
++		woe->free_ok += done;
++	}
++	return done;
++}
++
++/* Return actual hardware publications, including older pending entries.
++ * count=0 also retries; delayed work guarantees a trigger without a new IRQ.
++ */
++unsigned int sr7420_woe_tx_free_buf_batch(u8 port_id, const u32 *paddrs,
++					  unsigned int count)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	unsigned long flags;
++	unsigned int i, freed = 0;
++
++	if (!sr7420_woe_tx_en || port_id != SR7420_WOE_TX_PORT_5G ||
++	    (!paddrs && count))
++		return 0;
++	rcu_read_lock();
++	eth = rcu_dereference(sr7420_woe_eth);
++	if (!eth) {
++		rcu_read_unlock();
++		return 0;
++	}
++	woe = READ_ONCE(eth->woe_tx);
++	if (!woe) {
++		rcu_read_unlock();
++		return 0;
++	}
++	spin_lock_irqsave(&woe->free_lock, flags);
++	woe->free_calls++;
++	if (!READ_ONCE(woe->hw_programmed) || !woe->bp_ring_vaddr) {
++		woe->free_inactive += count;
++		spin_unlock_irqrestore(&woe->free_lock, flags);
++		rcu_read_unlock();
++		return 0;
++	}
++	for (i = 0; i < count; i++) {
++		u32 paddr = paddrs[i], slot;
++		int ret;
++
++		if (paddr < SR7420_WOE_TX_BP_POOL_PADDR ||
++		    paddr >= SR7420_WOE_TX_BP_POOL_PADDR + SR7420_WOE_TX_BP_POOL_SIZE) {
++			woe->free_bad_range++;
++			continue;
++		}
++		if (!IS_ALIGNED(paddr, 16)) {
++			woe->free_bad_align++;
++			continue;
++		}
++		if (paddr & (SR7420_WOE_TX_BP_SLOT_SIZE - 1U))
++			woe->free_nonzero_slot_off++;
++		slot = (paddr - SR7420_WOE_TX_BP_POOL_PADDR) >> 11;
++		ret = zx_bp_pending_push(woe->pending, slot);
++		if (ret == 0) {
++			woe->free_pending_duplicate++;
++			continue;
++		}
++		if (ret < 0) {
++			woe->free_pending_overflow++;
++			continue;
++		}
++		woe->free_accepted++;
++	}
++	if (woe->pending->count > woe->pending_high)
++		woe->pending_high = woe->pending->count;
++	freed = woe_bp_flush_locked(woe, 256);
++	if (woe->pending->count)
++		mod_delayed_work(system_wq, &woe->bp_retry, msecs_to_jiffies(10));
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++	rcu_read_unlock();
++	return freed;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_free_buf_batch);
++
++
++bool sr7420_woe_tx_lookup_netdev(struct net_device *ndev, u16 *hw_port)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	bool found = false;
++	int i;
++
++	if (!sr7420_woe_tx_en || !ndev)
++		return false;
++
++	rcu_read_lock();
++	eth = rcu_dereference(sr7420_woe_eth);
++	if (!eth) {
++		rcu_read_unlock();
++		return false;
++	}
++	woe = READ_ONCE(eth->woe_tx);
++	if (!woe) {
++		rcu_read_unlock();
++		return false;
++	}
++	if (!READ_ONCE(woe->hw_programmed)) {
++		rcu_read_unlock();
++		return false;
++	}
++
++	spin_lock_bh(&woe->lookup_lock);
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		if (woe->vaps[i].used && woe->vaps[i].hw_installed &&
++		    woe->vaps[i].ndev == ndev) {
++			if (hw_port)
++				*hw_port = woe->vaps[i].hw_port;
++			found = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&woe->lookup_lock);
++	rcu_read_unlock();
++	return found;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_lookup_netdev);
++
++bool sr7420_woe_tx_sta_ready(const u8 *mac, u16 hw_port)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_woe_tx *woe;
++	bool ready = false;
++	int i;
++
++	if (!sr7420_woe_tx_en || !mac)
++		return false;
++
++	rcu_read_lock();
++	eth = rcu_dereference(sr7420_woe_eth);
++	if (!eth) {
++		rcu_read_unlock();
++		return false;
++	}
++	woe = READ_ONCE(eth->woe_tx);
++	if (!woe) {
++		rcu_read_unlock();
++		return false;
++	}
++	if (!READ_ONCE(woe->hw_programmed)) {
++		rcu_read_unlock();
++		return false;
++	}
++
++	spin_lock_bh(&woe->lookup_lock);
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		if (woe->stas[i].used && woe->stas[i].hw_installed &&
++		    woe->stas[i].hw_port == hw_port &&
++		    ether_addr_equal(woe->stas[i].mac, mac)) {
++			ready = true;
++			break;
++		}
++	}
++	spin_unlock_bh(&woe->lookup_lock);
++	rcu_read_unlock();
++	return ready;
++}
++EXPORT_SYMBOL_GPL(sr7420_woe_tx_sta_ready);
++
++/* Called from zx279133_hardware_prepare() under eth->datapath_lock. */
++void zx279133_woe_tx_hw_resume(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++	int ret;
++
++	if (!sr7420_woe_tx_en || !woe)
++		return;
++
++	mutex_lock(&woe->lock);
++	if (woe->radio_registered && woe->radio_armed && !READ_ONCE(woe->hw_programmed)) {
++		ret = woe_hw_program_locked(eth, woe);
++		if (ret)
++			dev_warn(eth->dev, "WOE TX hw_resume failed: %d\n", ret);
++	}
++	mutex_unlock(&woe->lock);
++}
++
++#ifdef CONFIG_DEBUG_FS
++/* Fixed WOE-owned ERAM rows only; no raw address or writable debug ABI. */
++static void woe_tables_row(struct seq_file *s, struct zx279133_eth *eth,
++			   const char *name, u32 base, u32 index, u32 width,
++			   const u32 expected[4])
++{
++	u32 data[4] = {};
++	u32 per_row = 128 / width, count = width / 32;
++	u32 block = base + index / per_row;
++	u32 word = (index % per_row) * count;
++	int ret = base ? zx279133_native_eram_io(eth, block, data, false) : -ENODEV;
++	bool match = !ret && !memcmp(data + word, expected, count * sizeof(u32));
++
++	seq_printf(s, "target=%s index=%u width=%u block=%u word=%u rc=%d words=%08x,%08x,%08x,%08x expected=%08x,%08x,%08x,%08x match=%u\n",
++		   name, index, width, block, word, ret,
++		   data[0], data[1], data[2], data[3],
++		   expected[0], expected[1], expected[2], expected[3], match);
++}
++
++static int zx279133_woe_tables_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_woe_tx *woe;
++	const u32 tid_lo = (0x300U << 22) | (0x1b3U << 13) | (5U << 9);
++	unsigned int i, t;
++
++	if (!mutex_trylock(&eth->datapath_lock))
++		return -EAGAIN;
++	woe = eth->woe_tx;
++	if (!woe || !eth->hardware_prepared) {
++		mutex_unlock(&eth->datapath_lock);
++		return -ENETDOWN;
++	}
++	mutex_lock(&woe->lock);
++	seq_puts(s, "api=1 atomic_snapshot=0 table_data_written=0 units=raw word_order=native_eram\n");
++	if (!READ_ONCE(woe->hw_programmed)) {
++		seq_puts(s, "hw_programmed=0\n");
++		goto out;
++	}
++	woe_tables_row(s, eth, "wifi-global", eth->se_wifi_global_base, 0, 64,
++		       (u32[4]) { 0x07000000, 0x82002096 });
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		const struct sr7420_woe_vap *v = &woe->vaps[i];
++		u32 bssid[4], index, ext;
++		u8 b[16] = {};
++		unsigned int k;
++
++		if (!v->used || !v->hw_installed)
++			continue;
++		index = v->hw_port - SR7420_WOE_HW_PORT_BASE;
++		b[15] = 0x82;
++		b[14] = ((v->pdev_id & 3U) << 4) | ((v->pmac_id & 3U) << 2);
++		b[13] = v->pcie_slot_id & 3U;
++		b[12] = v->vdev_id;
++		put_unaligned_le32(((u32)(v->bank_id & 0x3fU) << 15) |
++				  (((v->port_id + 0x31U) & 0x3fU) << 6) | (0x10U << 1), b + 8);
++		put_unaligned_le16(v->tid_addr, b + 6);
++		for (k = 0; k < ETH_ALEN; k++)
++			b[k] = v->bssid[ETH_ALEN - 1 - k];
++		for (k = 0; k < 4; k++)
++			bssid[k] = get_unaligned_le32(b + 4 * k);
++		ext = (v->search_index & 0xfffffU) |
++		      ((u32)(v->cache_set_num & 0xfU) << 20) | BIT(31);
++		seq_printf(s, "vap=%u hw_port=%u tid=%u\n", i, v->hw_port, v->tid_addr);
++		woe_tables_row(s, eth, "wifi-bssid", eth->se_wifi_bssid_base, index, 128, bssid);
++		woe_tables_row(s, eth, "wifi-bssid-ext", eth->se_wifi_bssid_ext_base, index, 32,
++			       (u32[4]) { ext });
++		woe_tables_row(s, eth, "wifi-ssid", eth->se_wifi_ssid_base,
++			       ((u32)(v->port_id & 3U) << 4) | (v->vdev_id & 0xfU), 32,
++			       (u32[4]) { 0xa0000000U | (v->hw_port & 0x3fU) });
++		for (t = 0; t < SR7420_WOE_TID_PER_ENTITY; t++)
++			woe_tables_row(s, eth, "wifi-vap-tid", eth->se_wifi_tid_base,
++				       v->tid_addr + t, 64, (u32[4]) { tid_lo, 0x00800380 });
++		/* SDT6 fixed port-output base installed by the PPU runtime setup. */
++		if (v->hw_port >= 16 && v->hw_port < 32)
++			woe_tables_row(s, eth, "port-output", 23026, v->hw_port, 128,
++				       (u32[4]) { 0x10000U << (v->hw_port - 16) });
++	}
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		const struct sr7420_woe_sta *st = &woe->stas[i];
++
++		if (!st->used || !st->hw_installed)
++			continue;
++		seq_printf(s, "sta=%u mac=%pM tid=%u\n", i, st->mac, st->tid_addr);
++		for (t = 0; t < SR7420_WOE_TID_PER_ENTITY; t++)
++			woe_tables_row(s, eth, "wifi-sta-tid", eth->se_wifi_tid_base,
++				       st->tid_addr + t, 64, (u32[4]) { tid_lo, 0x00800180 });
++	}
++out:
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(zx279133_woe_tables);
++#endif
++
++/* Called from zx279133_hardware_unprepare() under eth->datapath_lock. */
++void zx279133_woe_tx_hw_suspend(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++
++	if (!woe)
++		return;
++
++	mutex_lock(&woe->lock);
++	woe_hw_quiesce_locked(eth, woe, true);
++	mutex_unlock(&woe->lock);
++}
++
++#ifdef CONFIG_DEBUG_FS
++static int zx279133_woe_tx_debugfs_show(struct seq_file *s, void *unused)
++{
++	struct zx279133_eth *eth = s->private;
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++	unsigned long flags;
++	u64 f_calls, f_ok, f_range, f_align, f_off, f_full, f_inact;
++	u16 bp_wr_sw;
++	u32 pending_count, pending_high, first[7];
++	u64 accepted, duplicate, overflow, retry_runs, retry_ok;
++	bool first_valid;
++	int i;
++
++	seq_printf(s, "param_enabled: %u\n", sr7420_woe_tx_en ? 1 : 0);
++	if (!woe)
++		return 0;
++
++	if (!mutex_trylock(&eth->datapath_lock))
++		return -EAGAIN;
++	mutex_lock(&woe->lock);
++
++	seq_printf(s, "hardware_prepared: %u\n", eth->hardware_prepared ? 1 : 0);
++	seq_printf(s, "radio_registered: %u\n", woe->radio_registered ? 1 : 0);
++	seq_printf(s, "radio_armed: %u\n", woe->radio_armed ? 1 : 0);
++	seq_printf(s, "hw_programmed: %u\n", READ_ONCE(woe->hw_programmed) ? 1 : 0);
++	seq_printf(s, "hw_desync_locked: %u\n", woe->hw_desync_locked ? 1 : 0);
++	seq_printf(s, "doorbell_paddr: 0x%08x\n", woe->doorbell_paddr);
++	seq_printf(s, "se_bases: global=%u bssid=%u tid=%u ssid=%u bssid_ext=%u staid_tid=%u(valid=%u)\n",
++		   eth->se_wifi_global_base, eth->se_wifi_bssid_base,
++		   eth->se_wifi_tid_base, eth->se_wifi_ssid_base,
++		   eth->se_wifi_bssid_ext_base, eth->se_wifi_staid_tid,
++		   eth->se_wifi_staid_tid_valid ? 1 : 0);
++
++	if (eth->hardware_prepared && READ_ONCE(woe->hw_programmed)) {
++		seq_printf(s, "mmio: ctrl=0x%08x rx_ctrl=0x%08x idle_rdy=0x%08x ring_en=0x%08x\n",
++			   readl(eth->base + ZX_WOE_CTRL_REG),
++			   readl(eth->base + ZX_WOE_RX_CTRL_REG),
++			   readl(eth->base + ZX_WOE_TX_WRP_IDLE_RDY_REG),
++			   readl(eth->base + ZX_WOE_TXQM_DMAD_RING_EN_REG));
++		seq_printf(s, "ring2: base=0x%08x wr_ptr=%u rd_ptr=%u depth=%u\n",
++			   readl(eth->base + ZX_WOE_RING2_DMAD_BASE),
++			   readl(eth->base + ZX_WOE_RING2_WR_PTR),
++			   readl(eth->base + ZX_WOE_RING2_RD_PTR),
++			   readl(eth->base + ZX_WOE_RING2_DEPTH));
++		{
++			u32 ext2 = readl(eth->base + 0x204808);
++			u32 qd[9];
++			int k;
++
++			for (k = 0; k < 9; k++)
++				qd[k] = readl(eth->base + 0x2c4c0 + 4U * k);
++			seq_printf(s, "ext_ring2: wp=%u rp=%u raw=0x%08x\n",
++				   ext2 & 0xffffU, ext2 >> 16, ext2);
++			seq_printf(s, "wsch: b183=0x%08x b185=0x%08x b18a=0x%08x b190=0x%08x\n",
++				   readl(eth->base + 0x2c60c),
++				   readl(eth->base + 0x2c614),
++				   readl(eth->base + 0x2c628),
++				   readl(eth->base + 0x2c640));
++			seq_printf(s, "qmg_desc_in: qid=0x%03x dw7=0x%08x dw2=0x%08x dw1=0x%08x dw0=0x%08x\n",
++				   qd[8] & 0x1ffU, qd[0], qd[5], qd[6], qd[7]);
++		}
++		seq_printf(s, "idm_band1: bp_base=0x%08x bp_wr_ptr=%u bp_rd_ptr=%u fifo_left=%u\n",
++			   readl(eth->base + ZX_IDM_BAND1_BP_BASE_REG),
++			   readl(eth->base + ZX_IDM_BAND1_BP_WR_PTR_REG),
++			   readl(eth->base + ZX_IDM_BAND1_BP_RD_PTR_REG),
++			   readl(eth->base + ZX_IDM_BAND1_BP_FIFO_LEFT_REG) & 0x1ffU);
++	}
++
++	spin_lock_irqsave(&woe->free_lock, flags);
++	f_calls = woe->free_calls;
++	f_ok = woe->free_ok;
++	f_range = woe->free_bad_range;
++	f_align = woe->free_bad_align;
++	f_off = woe->free_nonzero_slot_off;
++	f_full = woe->free_ring_full;
++	f_inact = woe->free_inactive;
++	bp_wr_sw = woe->bp_wr_ptr;
++	pending_count = woe->pending->count;
++	pending_high = woe->pending_high;
++	accepted = woe->free_accepted;
++	duplicate = woe->free_pending_duplicate;
++	overflow = woe->free_pending_overflow;
++	retry_runs = woe->free_retry_runs;
++	retry_ok = woe->free_retry_ok;
++	first_valid = woe->first_full_valid;
++	first[0] = woe->first_full_wr;
++	first[1] = woe->first_full_rd;
++	first[2] = woe->first_full_hw_wp;
++	first[3] = woe->first_full_fifo;
++	first[4] = woe->first_full_cfg;
++	first[5] = woe->first_full_paddr;
++	first[6] = woe->first_full_pending;
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++
++	seq_printf(s, "reclaim: sw_bp_wr=%u calls=%llu ok=%llu bad_range=%llu bad_align=%llu nonzero_off=%llu ring_full=%llu inactive=%llu\n",
++		   bp_wr_sw, f_calls, f_ok, f_range, f_align, f_off, f_full, f_inact);
++	seq_printf(s, "pending: count=%u high=%u accepted=%llu published=%llu duplicate=%llu overflow=%llu retry=delayed10ms retry_runs=%llu retry_published=%llu\n",
++		   pending_count, pending_high, accepted, f_ok, duplicate, overflow,
++		   retry_runs, retry_ok);
++	seq_printf(s, "first_full: valid=%u sw_wr=%u rd_raw=0x%08x hw_wp=%u fifo_raw=0x%08x cfg=0x%08x paddr=0x%08x queued=%u\n",
++		   first_valid, first[0], first[1], first[2], first[3], first[4], first[5], first[6]);
++	seq_printf(s, "bp_init: attempts=%u rc=%d before_rd=%u before_fifo=%u cleared_rd=%u cleared_fifo=%u seed_fifo=%u\n",
++		   woe->bp_init_attempts, woe->bp_init_rc, woe->bp_before_rd,
++		   woe->bp_before_fifo, woe->bp_cleared_rd, woe->bp_cleared_fifo, woe->bp_seed_fifo);
++	seq_printf(s, "ops: vap_ops=%llu sta_ops=%llu sta_zcam_fail=%llu\n",
++		   woe->vap_ops, woe->sta_ops, woe->sta_zcam_fail);
++
++	seq_puts(s, "vaps:\n");
++	for (i = 0; i < SR7420_WOE_MAX_VAPS; i++) {
++		const struct sr7420_woe_vap *v = &woe->vaps[i];
++
++		if (!v->used)
++			continue;
++		seq_printf(s, "  [%d] hw_port=0x%02x vdev=%u bank=%u pdev=%u pmac=%u tid=%u search=0x%x/%u bssid=%pM dev=%s hw=%u\n",
++			   i, v->hw_port, v->vdev_id, v->bank_id, v->pdev_id,
++			   v->pmac_id, v->tid_addr, v->search_index,
++			   v->cache_set_num, v->bssid,
++			   v->ndev ? netdev_name(v->ndev) : "none",
++			   v->hw_installed ? 1 : 0);
++	}
++
++	seq_puts(s, "stas:\n");
++	for (i = 0; i < SR7420_WOE_MAX_STAS; i++) {
++		const struct sr7420_woe_sta *st = &woe->stas[i];
++
++		if (!st->used)
++			continue;
++		seq_printf(s, "  [%d] mac=%pM hw_port=0x%02x vdev=%u staid=%u tid=%u zcam=(%u,%u,%u) hw=%u\n",
++			   i, st->mac, st->hw_port, st->vdev_id, st->staid,
++			   st->tid_addr, st->zblock, st->zcell, st->zaddr,
++			   st->hw_installed ? 1 : 0);
++	}
++
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(zx279133_woe_tx_debugfs);
++#endif
++
++static void zx279133_woe_tx_cleanup(void *data)
++{
++	struct zx279133_eth *eth = data;
++	struct zx279133_woe_tx *woe = eth->woe_tx;
++	void __iomem *bp_vaddr = NULL;
++	void __iomem *tcl_vaddr = NULL;
++	unsigned long flags;
++
++	if (!woe)
++		return;
++
++#ifdef CONFIG_DEBUG_FS
++	debugfs_remove_recursive(woe->debugfs_dir);
++	woe->debugfs_dir = NULL;
++#endif
++
++	mutex_lock(&sr7420_woe_global_lock);
++	if (rcu_dereference_protected(sr7420_woe_eth,
++			lockdep_is_held(&sr7420_woe_global_lock)) == eth)
++		rcu_assign_pointer(sr7420_woe_eth, NULL);
++
++	mutex_lock(&eth->datapath_lock);
++	mutex_lock(&woe->lock);
++	if (eth->hardware_prepared)
++		woe_hw_quiesce_locked(eth, woe, false);
++	woe_bp_stop_retry(woe);
++	spin_lock_irqsave(&woe->free_lock, flags);
++	bp_vaddr = woe->bp_ring_vaddr;
++	tcl_vaddr = woe->tcl_ring_vaddr;
++	woe->bp_ring_vaddr = NULL;
++	woe->tcl_ring_vaddr = NULL;
++	spin_unlock_irqrestore(&woe->free_lock, flags);
++	woe->radio_armed = false;
++	woe->radio_registered = false;
++	mutex_unlock(&woe->lock);
++	mutex_unlock(&eth->datapath_lock);
++	mutex_unlock(&sr7420_woe_global_lock);
++
++	/* Drain external NAPI/lookup readers before unmapping or freeing. */
++	synchronize_rcu();
++
++	if (tcl_vaddr)
++		iounmap(tcl_vaddr);
++	if (bp_vaddr)
++		iounmap(bp_vaddr);
++
++	eth->woe_tx = NULL;
++	if (woe->pending->count)
++		dev_warn(eth->dev, "WOE BP teardown retiring %u held slots; no hardware publication\n",
++			 woe->pending->count);
++	kvfree(woe->pending);
++	kfree(woe);
++}
++
++int zx279133_woe_tx_init(struct zx279133_eth *eth)
++{
++	struct zx279133_woe_tx *woe;
++	int ret;
++
++	woe = kzalloc(sizeof(*woe), GFP_KERNEL);
++	if (!woe)
++		return -ENOMEM;
++
++	woe->pending = kvzalloc(sizeof(*woe->pending), GFP_KERNEL);
++	if (!woe->pending) {
++		kfree(woe);
++		return -ENOMEM;
++	}
++	BUILD_BUG_ON(ZX_BP_PENDING_CAPACITY != SR7420_WOE_TX_BP_RING_ENTRIES);
++	woe->eth = eth;
++	mutex_init(&woe->lock);
++	spin_lock_init(&woe->free_lock);
++	INIT_DELAYED_WORK(&woe->bp_retry, woe_bp_retry_work);
++	spin_lock_init(&woe->lookup_lock);
++
++	eth->woe_tx = woe;
++
++	mutex_lock(&sr7420_woe_global_lock);
++	rcu_assign_pointer(sr7420_woe_eth, eth);
++	mutex_unlock(&sr7420_woe_global_lock);
++
++#ifdef CONFIG_DEBUG_FS
++	woe->debugfs_dir = debugfs_create_dir("zx279133", NULL);
++	if (!IS_ERR_OR_NULL(woe->debugfs_dir)) {
++		debugfs_create_file("woe_tx", 0400, woe->debugfs_dir, eth,
++				    &zx279133_woe_tx_debugfs_fops);
++		debugfs_create_file("woe_tables", 0400, woe->debugfs_dir, eth,
++				    &zx279133_woe_tables_fops);
++	} else
++		woe->debugfs_dir = NULL;
++#endif
++
++	ret = devm_add_action_or_reset(eth->dev, zx279133_woe_tx_cleanup, eth);
++	if (ret)
++		return ret;
++
++	if (sr7420_woe_tx_en)
++		dev_info(eth->dev, "SR7420 5 GHz WOE TX-only backend armed\n");
++
++	return 0;
++}
+--- a/drivers/net/ethernet/zte/zx279133.h
++++ b/drivers/net/ethernet/zte/zx279133.h
+@@ -617,6 +617,8 @@
+ 	ZX279133_XMAC_STATS,
+ };
+ 
++struct zx279133_woe_tx;
++
+ struct zx279133_eth {
+ 	struct device *dev;
+ 	struct net_device *ndev;
+@@ -629,6 +631,7 @@
+ 	 */
+ 	unsigned long lan_wan_vports;
+ 	struct zte_nppt *flow_offload;
++	struct zx279133_woe_tx *woe_tx;
+ 	struct zx279133_lan_service lan_service;
+ 	struct zx279133_netdev_stats stats;
+ 	/*
+@@ -684,6 +687,13 @@
+ 	u32 se_hash_alg_depth_saved[2];
+ 	u32 se_hash_id_map[4];
+ 	u32 se_multi_idx_map;
++	u32 se_wifi_global_base;
++	u32 se_wifi_bssid_base;
++	u32 se_wifi_tid_base;
++	u32 se_wifi_ssid_base;
++	u32 se_wifi_bssid_ext_base;
++	u8 se_wifi_staid_tid;
++	bool se_wifi_staid_tid_valid;
+ 	u32 smct_saved[18];
+ 	u32 sdet_saved[2];
+ 	u32 nppu_early_saved[5];
+@@ -878,6 +888,12 @@
+ int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
+ 				 bool *used);
+ int zx279133_flow_offload_init(struct zx279133_eth *eth);
++bool zx279133_woe_tx_param_enabled(void);
++int zx279133_woe_tx_init(struct zx279133_eth *eth);
++void zx279133_woe_tx_pre_tm_prepare(struct zx279133_eth *eth);
++void zx279133_woe_tx_pre_tm_restore(struct zx279133_eth *eth);
++void zx279133_woe_tx_hw_resume(struct zx279133_eth *eth);
++void zx279133_woe_tx_hw_suspend(struct zx279133_eth *eth);
+ void zx279133_flow_offload_flush(struct zx279133_eth *eth);
+ int zx279133_flow_offload_reset(struct zx279133_eth *eth);
+ bool zx279133_flow_offload_active(struct zx279133_eth *eth);
+--- /dev/null
++++ b/include/linux/sr7420_woe_tx.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_SR7420_WOE_TX_H
++#define _LINUX_SR7420_WOE_TX_H
++
++#include <linux/if_ether.h>
++#include <linux/types.h>
++
++struct net_device;
++
++/* Stage B: 5 GHz (Band 1 / WOE Ring 2 / QCN9274 0000:01:00.0) TX-only constants. */
++#define SR7420_WOE_TX_PORT_5G			1U
++#define SR7420_WOE_TX_BAND_5G			1U
++#define SR7420_WOE_TX_RING_5G			2U
++#define SR7420_WOE_TX_PCIE_SLOT_5G		1U
++
++#define SR7420_WOE_TX_BP_POOL_PADDR		0xbde10000U
++#define SR7420_WOE_TX_BP_POOL_SIZE		0x02000000U
++#define SR7420_WOE_TX_BP_SLOT_SIZE		2048U
++#define SR7420_WOE_TX_BP_RING_ENTRIES		16384U
++#define SR7420_WOE_TX_BP_RING_PADDR		0xbfe10000U
++#define SR7420_WOE_TX_BP_RING_SIZE		(SR7420_WOE_TX_BP_RING_ENTRIES * 4U)
++
++#define SR7420_WOE_TX_TCL_RING_PADDR		0xbfe20000U
++#define SR7420_WOE_TX_TCL_RING_ENTRIES		8192U
++#define SR7420_WOE_TX_TCL_RING_ENTRY_SIZE	32U
++#define SR7420_WOE_TX_TCL_RING_SIZE		(SR7420_WOE_TX_TCL_RING_ENTRIES * \
++						 SR7420_WOE_TX_TCL_RING_ENTRY_SIZE)
++
++/* WOE Ring 2 rd_ptr MMIO physical address written by QCN9274 TCL 24 TP_ADDR. */
++#define SR7420_WOE_TX_TCL_TP_PADDR		0x192044ecU
++/* QCN9274 5 GHz PCIe BAR0 (0x20000000) + Window 3 (0x180000) + TCL 24 HP (0x46000). */
++#define SR7420_WOE_TX_EXPECTED_DOORBELL		0x201c6000U
++
++struct sr7420_woe_tx_radio_cfg {
++	u8 port_id;
++	u8 pcie_slot_id;
++	u32 tcl_hp_doorbell_paddr;
++	u32 tcl_ring_entries;
++};
++
++struct sr7420_woe_tx_ring_info {
++	dma_addr_t tcl_ring_paddr;
++	void __iomem *tcl_ring_vaddr;
++	u32 tcl_ring_entries;
++	dma_addr_t tcl_tp_paddr;
++};
++
++struct sr7420_woe_tx_vap_cfg {
++	u8 port_id;
++	u8 vdev_id;
++	u8 pdev_id;
++	u8 pmac_id;
++	u8 bank_id;
++	u16 search_index;
++	u16 cache_set_num;
++	u8 bssid[ETH_ALEN];
++	struct net_device *ndev;
++};
++
++struct sr7420_woe_tx_sta_cfg {
++	u8 port_id;
++	u8 vdev_id;
++	u16 staid;
++	u8 mac[ETH_ALEN];
++};
++
++bool sr7420_woe_tx_enabled(void);
++int sr7420_woe_tx_register_radio(const struct sr7420_woe_tx_radio_cfg *cfg,
++				 struct sr7420_woe_tx_ring_info *out);
++int sr7420_woe_tx_activate_radio(u8 port_id);
++void sr7420_woe_tx_unregister_radio(u8 port_id);
++int sr7420_woe_tx_set_vap(const struct sr7420_woe_tx_vap_cfg *cfg);
++void sr7420_woe_tx_del_vap(u8 port_id, u8 vdev_id);
++int sr7420_woe_tx_set_sta(const struct sr7420_woe_tx_sta_cfg *cfg);
++void sr7420_woe_tx_del_sta(u8 port_id, u8 vdev_id, const u8 *mac);
++/* Retains valid full-ring entries; returns publications including prior pending.
++ * count=0 retries pending entries without transferring new addresses.
++ */
++unsigned int sr7420_woe_tx_free_buf_batch(u8 port_id, const u32 *paddrs,
++					  unsigned int count);
++bool sr7420_woe_tx_lookup_netdev(struct net_device *ndev, u16 *hw_port);
++bool sr7420_woe_tx_sta_ready(const u8 *mac, u16 hw_port);
++
++#endif /* _LINUX_SR7420_WOE_TX_H */
+--- a/include/linux/zte_nppt_offload.h
++++ b/include/linux/zte_nppt_offload.h
+@@ -39,6 +39,7 @@
+ 	ZX279133_FLOW_PORT_NONE,
+ 	ZX279133_FLOW_PORT_LAN,
+ 	ZX279133_FLOW_PORT_WAN,
++	ZX279133_FLOW_PORT_WIFI,
+ };
+ 
+ struct zx279133_wanid_profile {

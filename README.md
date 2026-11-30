@@ -4,7 +4,13 @@
 
 [下载 USB44 r2 实验预发布](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-20261118) · [下载 stable/autostart 增强版](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-stable-autostart-20261119) · [一行安装命令](docs/INSTALL-R2-ONE-LINE.sh) · [完整安装说明](docs/INSTALLER.md) · [r2 模块软件源](docs/REPOSITORIES.md)
 
-## 快速开始：从原厂启动 U 盘系统
+## 5 GHz WOE TX 实验发行（2026-12-01）
+
+[GitHub 发行资产](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-20261201) · [WOE TX 安装和验证说明](docs/WOE-TX-RELEASE.md)
+
+本版提供 5 GHz 下行硬件数据路径、配套签名 kmod、USB 系统和一键安装/启动。`--persistent` 通过原厂 dlspeed 插件自启，首次 USB 启动采用 5 分钟确认窗口。
+
+## r2 历史版快速开始
 
 当前方案是在原厂完成硬件初始化后，通过 kexec 启动 U 盘中的 ImmortalWrt，使用可写 ext4 根分区；这不是在 LXC 容器里运行 ImmortalWrt。需要已获授权的原厂 root shell，仅验证过原厂 Linux `5.4.196`。网页上传安装仍未完成。
 

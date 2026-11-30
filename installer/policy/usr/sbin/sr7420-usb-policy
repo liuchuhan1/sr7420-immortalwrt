@@ -116,8 +116,8 @@ close_boot || fail 'cannot unmount USB boot partition'
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
 [ -n "$boot_id" ] || fail 'missing boot id'
 n=0
-limit=125
-[ "$confirmed" != "$identity" ] || limit=110
+limit=305
+[ "$confirmed" != "$identity" ] || limit=290
 while [ "$n" -lt "$limit" ]; do
  sleep 1; n=$((n+1))
  if [ "$confirmed" = "$identity" ]; then

@@ -28,10 +28,11 @@ case " ${*} " in *' --erase-single-usb '*)
   case "$option" in --boot) :;; *) die "single-USB mode accepts only --boot; use explicit installer options otherwise";; esac
  done;; esac
 [ "$(id -u)" = 0 ] || die 'run from an authorized stock root shell'
-[ "$(uname -r)" = 5.4.196 ] || die 'return to the validated stock 5.4.196 system first; no disk changed'
 MODEL=$(tr -d '\000\r\n' </proc/device-tree/model)
-[ "$MODEL" = 'ZTE 133' ] || die 'unexpected board; no disk changed'
-awk '$2=="/var" && $3=="tmpfs" {ok=1} END {exit !ok}' /proc/mounts || die '/var must be RAM-backed'
+[ "$MODEL" = 'ZTE 133' ] && tr '\000' '\n' </proc/device-tree/compatible | grep -qx 'zte,133' ||
+ die 'unexpected board; no disk changed'
+awk '$2=="/" && $3=="jffs2" {root=1} $2=="/var" && $3=="tmpfs" {ram=1}
+     END {exit !(root && ram)}' /proc/mounts || die 'use the stock system with RAM-backed /var'
 command -v curl >/dev/null 2>&1 || die 'stock HTTPS curl is required'
 MEM=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
 [ -n "$MEM" ] && [ "$MEM" -ge 286720 ] || die 'at least 280 MiB available RAM is required'
