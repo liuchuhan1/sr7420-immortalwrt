@@ -4,6 +4,12 @@
 
 [下载 USB44 r2 实验预发布](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-20261118) · [一行安装命令](docs/INSTALL-R2-ONE-LINE.sh) · [完整安装说明](docs/INSTALLER.md) · [Windows GUI 使用说明](docs/WINDOWS-GUI.md) · [r2 模块软件源](docs/REPOSITORIES.md)
 
+## 双核 SMP + 5 GHz WOE TX（Windows GUI）
+
+[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows x64 GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI.exe) · [使用说明](https://github.com/liuchuhan1/sr7420-immortalwrt/blob/bcdd6e97b1b981b86eb2689d612192bfb65c5cb1/windows-gui/README.md) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI.sha256)
+
+双击 EXE 即可检测、预检、安装和启动 SR7420 双核 USB 固件，也可配置原厂 dlspeed 自启。电脑接 LAN1–3 并启用 DHCP，使用已有的原厂 root Telnet 凭据。首次安装前备份所选 U 盘。
+
 ## 快速开始：从原厂启动 U 盘系统
 
 当前方案是在原厂完成硬件初始化后，通过 kexec 启动 U 盘中的 ImmortalWrt，使用可写 ext4 根分区；这不是 LXC 容器。需要已获授权的原厂 root shell，仅验证过原厂 Linux `5.4.196`。原厂网页升级页不支持此 USB 系统包；受支持的持久自启仅通过 Windows GUI 配置。
