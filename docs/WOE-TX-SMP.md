@@ -10,6 +10,12 @@
 
 软件源包含本次全量构建的 1109 个 kmod APK 和 1 个 kernel APK。完整 ABI 为 `6.18.60~2b497291254683b6ce56b38338fafb7e-r1`。新固件内置双核发行对应的索引 URL 与公钥。按本版完整 USB 归档安装即可匹配启动内核和模块。
 
+## Windows GUI
+
+[下载 Windows x64 EXE](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI.exe) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI.sha256) · [使用与构建说明](../windows-gui/README.md)
+
+双击运行，无需安装 Python。电脑连接 LAN1–3 并启用 DHCP，填入原厂 LAN 地址和已有的 root Telnet 凭据。检测并预检 U 盘后可安装双核固件，随后选择单次启动或配置原厂自启。首次安装需要确认清空目标 U 盘。离线安装使用工具下载并校验的本版 ZIP。
+
 ## 安装与回退
 
 在已获授权的原厂 root shell 运行配套脚本。全新安装会按脚本的磁盘条件格式化目标 U 盘。首次切换后，从外部检查 SSH、LuCI、USB 根与无线，再在 5 分钟内执行 `sr7420-usb-confirm`。在 USB 系统用 `cat /sys/devices/system/cpu/online` 检查双核是否上线，预期为 `0-1`。

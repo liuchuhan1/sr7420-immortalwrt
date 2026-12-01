@@ -4,6 +4,12 @@
 
 [下载 USB44 r2 实验预发布](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-20261118) · [下载 stable/autostart 增强版](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-stable-autostart-20261119) · [一行安装命令](docs/INSTALL-R2-ONE-LINE.sh) · [完整安装说明](docs/INSTALLER.md) · [r2 模块软件源](docs/REPOSITORIES.md)
 
+## 双核 SMP + 5 GHz WOE TX（2026-12-01）
+
+[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI.exe) · [GUI 使用说明](windows-gui/README.md)
+
+Windows x64 用户可通过配套 GUI 检测、预检、安装和启动路由器上的 U 盘，也可配置原厂 dlspeed 自启。需要原厂 root Telnet 凭据，首次安装前需备份目标 U 盘。
+
 ## 5 GHz WOE TX 实验发行（2026-12-01）
 
 [GitHub 发行资产](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-20261201) · [WOE TX 安装和验证说明](docs/WOE-TX-RELEASE.md)
