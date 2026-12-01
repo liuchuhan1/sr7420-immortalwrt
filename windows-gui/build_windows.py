@@ -9,11 +9,12 @@ import subprocess
 import sys
 import tempfile
 
+from sr7420 import GUI_VERSION
 from sr7420.offline_package import FIRMWARE_TAG, LAUNCHER_NAME, LAUNCHER_SHA256, _download, asset_url
 from sr7420.usb import launcher_payloads
 
 
-NAME = 'SR7420-USB44-SMP-GUI'
+NAME = f'SR7420-USB44-SMP-GUI-v{GUI_VERSION}'
 SOURCE = Path(__file__).resolve().parent
 
 

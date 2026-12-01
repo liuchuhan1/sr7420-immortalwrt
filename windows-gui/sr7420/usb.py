@@ -360,7 +360,8 @@ def build_remote_command(stage_id, launcher_url, archive_hash, action,
     script = [
         "set -eu",
         "umask 077",
-        "[ \"$(uname -r)\" = 5.4.196 ] && "
+        "stock_kernel=$(uname -r 2>/dev/null) || stock_kernel=",
+        "printf '%s%s\\n' 'SR7420-GUI: stock-kernel=' \"$stock_kernel\"",
         "[ \"$(tr -d '\\000\\r\\n' </proc/device-tree/model)\" = 'ZTE 133' ] || exit 44",
         "d=" + _q(directory),
         "phase=prepare_temp; "
@@ -498,6 +499,12 @@ def usb_output_handler(session, stage_id, progress):
                     invalid = True
                 else:
                     helper.extend(bytes.fromhex(line))
+            elif progress and line.startswith('SR7420-GUI: stock-kernel='):
+                version = line.partition('=')[2]
+                if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+~-]{0,127}', version):
+                    progress(f'当前原厂内核版本 {version}')
+                else:
+                    progress('当前原厂内核版本未能读取。')
             elif progress and line in PROGRESS_MESSAGES:
                 progress(PROGRESS_MESSAGES[line])
 
@@ -591,7 +598,7 @@ def operation_result(action, response, stage_id, serial=None):
     if status == 43:
         raise ValueError("路由器收到的启动器 SHA256 不匹配，操作已停止。")
     if status == 44:
-        raise ValueError("路由器未通过原厂 Linux 5.4.196 和设备型号校验。")
+        raise ValueError("路由器设备型号与 SR7420 不匹配。")
     if status == 45:
         raise ValueError("配套 SHA256 工具传送或校验失败，请检查局域网连接后重试。")
     if status == 46:

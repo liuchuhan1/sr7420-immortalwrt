@@ -8,6 +8,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from sr7420 import GUI_VERSION
 from sr7420.common import lan_host, require
 from sr7420.confirmation import USB_PASSWORD, resolve_dhcp_adapter, wait_for_confirmation
 from sr7420.offline_package import FIRMWARE_TAG, download_offline_package, embedded_launcher
@@ -15,7 +16,7 @@ from sr7420.usb import (UsbBootPending, execute_usb_operation, inspect_usb_mount
                         launcher_payloads, validate_usb_target)
 
 
-TITLE = 'SR7420 双核 USB 固件工具'
+TITLE = f'SR7420 双核 USB 固件工具 v{GUI_VERSION}'
 LABELS = {
     'detect': '检测 U 盘',
     'check': '预检所选 U 盘',
@@ -315,8 +316,8 @@ def main():
         root.update()
         assert set(launcher_payloads(embedded_launcher())) == {'launcher.tar.gz', 'sha256'}
         assert app.root.title() == TITLE and len(app.combo['values']) == 0
-        args.self_test.write_text(json.dumps({'passed': True, 'tk': tk.TkVersion, 'release': FIRMWARE_TAG}),
-                                  encoding='utf-8')
+        report = {'passed': True, 'tk': tk.TkVersion, 'release': FIRMWARE_TAG, 'gui_version': GUI_VERSION}
+        args.self_test.write_text(json.dumps(report), encoding='utf-8')
         root.destroy()
     else:
         root.mainloop()
