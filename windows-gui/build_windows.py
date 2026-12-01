@@ -21,12 +21,13 @@ SOURCE = Path(__file__).resolve().parent
 def collect_notices(target):
     target.mkdir()
     shutil.copy2(SOURCE / 'LICENSE', target / 'SR7420-LICENSE.txt')
+    shutil.copy2(SOURCE / 'LICENSES-zte-config-utility.txt', target / 'LICENSES-zte-config-utility.txt')
     shutil.copy2(SOURCE / 'THIRD-PARTY.md', target)
     base = Path(sys.base_prefix)
     shutil.copy2(base / 'LICENSE.txt', target / 'Python-LICENSE.txt')
     shutil.copy2(base / 'tcl/tk8.6/license.terms', target / 'Tk-license.terms')
     for name in ('paramiko', 'bcrypt', 'cryptography', 'pynacl', 'cffi', 'pycparser', 'invoke', 'packaging',
-                 'pyinstaller'):
+                 'pycryptodomex', 'pyinstaller'):
         package = distribution(name)
         folder = target / name
         folder.mkdir()
@@ -59,7 +60,9 @@ def main():
         notices = temp / 'notices'
         collect_notices(notices)
         subprocess.run([sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--onefile', '--windowed',
-                        '--noupx', '--name', NAME, '--paths', str(SOURCE), '--add-data', f'{launcher};assets',
+                        '--noupx', '--name', NAME, '--paths', str(SOURCE),
+                        '--hidden-import', 'Cryptodome.Cipher._raw_aes',
+                        '--add-data', f'{launcher};assets',
                         '--add-data', f'{notices};notices', '--distpath', str(output),
                         '--workpath', str(temp / 'work'), '--specpath', str(temp / 'spec'),
                         str(SOURCE / 'sr7420_gui.py')], check=True, cwd=SOURCE)

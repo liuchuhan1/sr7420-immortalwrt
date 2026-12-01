@@ -12,9 +12,9 @@
 
 ## Windows GUI
 
-[下载 Windows x64 EXE](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.1.exe) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.1.sha256) · [使用与构建说明](../windows-gui/README.md)
+[下载 Windows x64 EXE](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.2.exe) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.2.sha256) · [使用与构建说明](../windows-gui/README.md)
 
-双击运行，无需安装 Python。电脑连接 LAN1–3 并启用 DHCP，填入原厂 LAN 地址和已有的 root Telnet 凭据。检测并预检 U 盘后可安装双核固件，随后选择单次启动或配置原厂自启。首次安装需要确认清空目标 U 盘。离线安装使用工具下载并校验的本版 ZIP。v1.1 在运行记录中显示当前原厂内核版本，版本号仅供参考。
+双击运行，无需安装 Python。v1.2 整合“Telnet 配置”与“U 盘固件”两页，均取消原厂版本限制，仅在运行记录中提示当前版本。电脑连接 LAN1–3 并启用 DHCP：未开启 Telnet 时，可在“Telnet 配置”页用原厂管理员密码备份并生成 4 字段候选配置、确认上传并自动验证 LAN Telnet（WAN Telnet 保持关闭）；随后凭据会自动填入“U 盘固件”页（也可手动输入或导入 JSON），用于检测、预检、安装双核固件及单次启动或配置原厂自启。首次安装需要确认清空目标 U 盘，离线安装使用工具下载并校验的本版 ZIP。
 
 ## 安装与回退
 

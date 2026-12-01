@@ -1,4 +1,5 @@
-"""Bounded Telnet transport for an authorized stock LAN root session."""
+"""Bounded root-login verifier; no command runner, transcript files or retry loop."""
+from contextlib import closing
 import re
 import socket
 import time
@@ -7,6 +8,7 @@ from .common import lan_host, require
 
 PROMPT = r"(?:^|[\r\n])/ # ?(?:\r?\n)?$"
 LOGIN_PROMPT = r"(?:login|username)\s*:"
+RESTORE_WAIT_SECONDS = 120
 
 
 class Telnet:
@@ -81,3 +83,45 @@ class Telnet:
         self.receive(r"password\s*:", seconds=seconds)
         self.send(password)
         self.receive(PROMPT, seconds=seconds)
+
+    def verify(self, username, password, *, seconds=6):
+        self.login(username, password, seconds=seconds)
+        return self._verify_identity(seconds=seconds)
+
+    def _verify_identity(self, *, seconds):
+        self.send("id")
+        identity = self.receive(PROMPT, seconds=seconds)
+        require(re.search(r"\buid=0(?:\D|$)", identity) is not None, "Login is not a verified root shell")
+        self.send("uname -n")
+        host = self.receive(PROMPT, seconds=seconds)
+        require(re.search(r"(?:^|[\r\n])SR7420(?:[\r\n]|$)", host) is not None,
+                "Unexpected hostname: verify the device manually")
+        return {"root_verified": True, "hostname": "SR7420", "transport": "LAN Telnet"}
+
+
+def wait_for_telnet(host, password, *, seconds=RESTORE_WAIT_SECONDS, progress=None):
+    """Check availability during recovery and verify the new credentials once."""
+    host = lan_host(host)
+    start = time.monotonic()
+    deadline = start + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        if progress:
+            progress(int(time.monotonic() - start))
+        try:
+            with closing(Telnet(host, connect_timeout=min(1.0, remaining))) as session:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                session.receive(LOGIN_PROMPT, seconds=min(2.0, remaining))
+                try:
+                    session._finish_login("root", password, seconds=2)
+                    session._verify_identity(seconds=2)
+                except (OSError, ValueError):
+                    # Credentials are submitted only once, after a valid login prompt.
+                    return "login-unverified"
+                return "verified"
+        except OSError:
+            time.sleep(max(0, min(1.0, deadline - time.monotonic())))
+        except ValueError:
+            return "login-unverified"
+    return "not-reachable"

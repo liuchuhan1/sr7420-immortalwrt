@@ -6,9 +6,9 @@
 
 ## 双核 SMP + 5 GHz WOE TX（2026-12-01）
 
-[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.1.exe) · [GUI 使用说明](windows-gui/README.md)
+[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.2.exe) · [GUI 使用说明](windows-gui/README.md)
 
-Windows x64 用户可通过配套 GUI 检测、预检、安装和启动路由器上的 U 盘，也可配置原厂 dlspeed 自启。需要原厂 root Telnet 凭据，首次安装前需备份目标 U 盘。v1.1 在运行记录中显示当前原厂内核版本。
+Windows x64 用户可通过配套 GUI 检测、预检、安装和启动路由器上的 U 盘，也可配置原厂 dlspeed 自启。v1.2 已整合原厂 Telnet 开启功能（“Telnet 配置”页）与“U 盘固件”页，均取消原厂版本限制，仅在运行记录中提示当前版本；首次安装前需备份目标 U 盘。
 
 ## 5 GHz WOE TX 实验发行（2026-12-01）
 
