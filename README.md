@@ -6,9 +6,9 @@
 
 ## 双核 SMP + 5 GHz WOE TX（Windows GUI）
 
-[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows x64 GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.1.exe) · [使用说明](https://github.com/liuchuhan1/sr7420-immortalwrt/blob/9a9657871348f1a325346607cd4e51d0a3d58373/windows-gui/README.md) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.1.sha256)
+[双核预发行页](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-woe-tx-smp-20261201) · [Windows x64 GUI 下载](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.2.exe) · [使用说明](https://github.com/liuchuhan1/sr7420-immortalwrt/blob/7799a33284f5443df0364d94e137eba8d258b470/windows-gui/README.md) · [SHA256](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-woe-tx-smp-20261201/SR7420-USB44-SMP-GUI-v1.2.sha256)
 
-双击 EXE 即可检测、预检、安装和启动 SR7420 双核 USB 固件，也可配置原厂 dlspeed 自启。电脑接 LAN1–3 并启用 DHCP，使用已有的原厂 root Telnet 凭据。首次安装前备份所选 U 盘。v1.1 在运行记录中显示当前原厂内核版本。
+双击 EXE 即可使用整合的“Telnet 配置”与“U 盘固件”两页：支持用原厂管理员密码备份并开启原厂 LAN Telnet（WAN Telnet 保持关闭），以及检测、预检、安装、启动 SR7420 双核 USB 固件和配置原厂 dlspeed 自启。v1.2 取消原厂固件与内核版本限制，仅在运行记录中提示当前版本；首次安装前请备份所选 U 盘。
 
 ## 快速开始：从原厂启动 U 盘系统
 
