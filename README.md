@@ -2,7 +2,32 @@
 
 这是 SR7420 的开发移植、补丁和 USB 系统切换工具源码。目前不提供可直接交给原厂升级页的刷机包。
 
-[下载 USB44 r2 实验预发布](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-20261118) · [一行安装命令](docs/INSTALL-R2-ONE-LINE.sh) · [完整安装说明](docs/INSTALLER.md) · [Windows GUI 使用说明](docs/WINDOWS-GUI.md) · [r2 模块软件源](docs/REPOSITORIES.md)
+[下载方案 3 内存回收增量更新（预发布）](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-memory-plan3-20261217) · [下载 USB44 r2 实验预发布](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-r2-20261118) · [一行安装命令](docs/INSTALL-R2-ONE-LINE.sh) · [完整安装说明](docs/INSTALLER.md) · [Windows GUI 使用说明](docs/WINDOWS-GUI.md) · [r2 模块软件源](docs/REPOSITORIES.md)
+
+## 最新进度：方案 3 内存回收（2026-12-17）
+
+方案 3 已在单台设备上完成从原厂系统经 `kexec` 启动的实机核验：Linux `MemTotal` 从方案 1 + 2 的 `768960 kB` 提升到 `883428 kB`，净增约 111.8 MiB。fail-closed 逻辑只在新内核验证 XMAC/IDM 交接、SE/PPU 空闲、NPPT AXI 请求与写完成计数、映射钳制读回全部通过后，才在内存中把 SE 哈希预留从 128 MiB 缩为 16 MiB。U 盘原内核、完整 128 MiB `board.dtb` 与启动清单保持不变；任何失败路径仍保留完整预留。
+
+- [方案 3 实测文档](docs/SR7420-MEMORY-RECLAIM-PLAN3.md)
+- [方案 3 预发布与全部资产](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-memory-plan3-20261217)
+- [方案 3 一键启动脚本](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-memory-plan3-20261217/sr7420-plan3-boot.sh)
+- [SHA256SUMS](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-memory-plan3-20261217/SHA256SUMS)
+
+方案 3 是增量更新，不是新的完整 USB 系统包。使用前必须先安装并验证 USB44 SMP WOE TX 根系统以及方案 1 + 2。方案 3 预发布包含 fail-closed 内核、16 MiB 安全回滚 `npu.ko`、CPU1 parking 模块、静态 SHA256 校验器和原厂端启动脚本。原始诊断日志、个人路径、设备身份、IP、序列号、MAC、密码与私有配置未上传。
+
+### 方案 3 使用方法
+
+在已获授权的原厂 Linux `5.4.196` root shell 中，确认已插入含有已验证 USB44 系统的 U 盘，然后下载并运行发布页中的启动脚本：
+
+```sh
+cd /var
+curl -fL -o sr7420-plan3-boot.sh https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-memory-plan3-20261217/sr7420-plan3-boot.sh
+sh sr7420-plan3-boot.sh --device /dev/sdX
+```
+
+`/dev/sdX` 必须替换为实际的 USB44 磁盘设备。脚本不会格式化磁盘，也不会修改 `/dev/sda1/Image`、`board.dtb`、`boot.sha256` 或 `device.sha256`。它会在校验资产、U 盘原始内核、128 MiB DTB、根分区身份与模块备份后，原子替换 USB 根分区中的 `npu.ko`，装载方案 3 内核与 CPU1 parking 模块，然后从原厂内核执行 `kexec`。启动后按项目既有流程从外部确认管理面。
+
+实测覆盖“重启进入原厂系统后受控 `kexec` 到方案 3”的路径。独立断电自启、故障注入、驱动卸载回滚和双向吞吐仍待验证。更详细的启用条件、寄存器门控、实测数字和边界见 [方案 3 实测文档](docs/SR7420-MEMORY-RECLAIM-PLAN3.md)。
 
 ## 双核 SMP + 5 GHz WOE TX（Windows GUI）
 
@@ -28,22 +53,23 @@
 
 每次 U 盘启动都需要新的外部确认。只打开 LuCI、只等本机服务就绪，均不会取消回退倒计时。完整操作、离线安装、失败处理和返回原厂的方法见 [安装说明](docs/INSTALLER.md)。
 
-
-## 当前状态（2026-11-18）
+## 当前状态（2026-12-17）
 
 | 项目 | 状态 |
 | --- | --- |
 | 原厂 kexec 进入新内核 | r2 USB 系统已实机验证 |
 | USB 识别、挂载 ext4 根分区 | r2 已验证，可写 USB 根分区 |
 | USB 根系统启动后网口获取地址/管理访问 | r2 DHCP、SSH、LuCI 登录与配置权限已验证 |
-| 双无线、hostapd/netifd/LuCI 控制 | r2 两个 radio 启动；客户端连接/吞吐仍待专门测试 |
+| 双无线、hostapd/netifd/LuCI 控制 | 双频 AP 已验证；5 GHz WOE TX/RX 已实机验证 |
+| 双核 `0-1` | SMP WOE TX USB44 预发布与方案 3 实测通过；独立断电自启未单独验收 |
+| 方案 1 + 2 内存预留 | `ath12k` 内存模式 1、禁用独立 CALDB 分配，WOE 预留 66 MiB |
+| 方案 3 内存回收 | 单台设备经原厂 `kexec` 实测通过，净增约 111.8 MiB；fail-closed 门控与 16 MiB 映射已验证 |
 | 全量 kmod | 1109 个目标可选包全部构建；403 个未选中项另行列出 |
 | USB44 r2 在线安装与启动器 | 原厂一行命令在线下载安装、重复复用及新发布归档启动均已实机验证 |
-| 双核、交换机独立冷启动 | 未完成 |
 | 原厂配置恢复/升级页一次上传安装 | 未验证，不生成伪装的原厂升级包 |
 | 原厂持久自启入口 | 通过 Windows GUI 配置；首次启动仍须外部确认 |
 
-源码固定 Linux **6.18.60**、无线 backports **6.18.26**。保留已经验证的 warm handover 与双无线 vendor ABI 适配。`nosmp` 仍是启动条件，不宣称双核支持。
+源码固定 Linux **6.18.60**、无线 backports **6.18.26**。保留已经验证的 warm handover 与双无线 vendor ABI 适配。
 
 ## 公开版默认设置
 
@@ -64,6 +90,7 @@
 - `installer/`：USB 安装/切换源码模板和辅助 C 程序。
 - `tools/`：配置、模块选择/报告、隐私检查、签名软件源和空间整理工具。
 - `tests/`：用合成数据测试 SHA、TLV、校准映射、DTB MAC 替换和脚本语法。
+- `docs/SR7420-MEMORY-RECLAIM-PLAN3.md`：方案 3 fail-closed 内存回收实测文档。
 
 参考 [构建说明](docs/BUILD.md)、[安装器状态与设计](docs/INSTALLER.md)、[隐私处理](docs/PRIVACY.md)、[兼容性说明](docs/PORT.md)。
 
