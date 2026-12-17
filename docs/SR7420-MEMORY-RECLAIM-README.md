@@ -1,9 +1,3 @@
-# SR7420 WOE / 内存优化系列文档
+# SR7420 WOE 与内存优化
 
-本目录记录 ZTE SR7420（ZX279133）USB44 / ImmortalWrt 5 GHz WOE 与内存优化的实机验证结论。
-
-| 文档 | 内容 |
-| --- | --- |
-| [SR7420-MEMORY-RECLAIM-PLAN3.md](SR7420-MEMORY-RECLAIM-PLAN3.md) | 方案 3：SE hash 从 128 MiB 安全回收为 16 MiB 的 fail-closed 实现与冷重启核验 |
-
-公开文档不包含原始诊断日志、个人路径、IP、设备序列号、实际 MAC、密码或私有配置。
+[方案 3 内存回收实测](SR7420-MEMORY-RECLAIM-PLAN3.md)记录了 SE 哈希预留从 128 MiB 缩至 16 MiB 的启用条件、回退设计，以及经原厂系统 `kexec` 启动后的实机结果。
