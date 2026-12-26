@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Offline checks for module ordering and actual initramfs/archive formats."""
-import importlib.util, os, stat, struct, sys, tempfile
+import hashlib, importlib.util, os, stat, struct, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
-from usb_artifacts import archive_tree, module_closure, module_info, newc, sha256
+from usb_artifacts import archive_tree, manifest_tree, module_closure, module_info, newc, sha256
+from verify_usb_bundle import manifest as verify_manifest
 
 
 def fake_module(dependencies):
@@ -83,8 +84,18 @@ with tempfile.TemporaryDirectory(prefix='sr7420-artifacts-') as tmp:
     source.mkdir()
     (source / 'hello').write_text('deterministic\n')
     os.symlink('hello', source / 'link')
+    # Symlinks must be excluded from integrity manifests while regular files stay hashed.
+    manifest_tree(source, root / 'tree.sha256')
+    assert [line.split('  ', 1)[1] for line in (root / 'tree.sha256').read_text().splitlines()] == ['hello']
+    manifest_tree(source, root / 'explicit.sha256', [source / 'hello', source / 'link'])
+    assert [line.split('  ', 1)[1] for line in (root / 'explicit.sha256').read_text().splitlines()] == ['hello']
+    digest = hashlib.sha256(b'deterministic\n').hexdigest()
+    fake_tree = {'hello': b'deterministic\n', 'link': ('link', 'hello')}
+    assert verify_manifest(fake_tree, f'{digest}  hello\n'.encode()) == 1
+    rejects(lambda: verify_manifest(fake_tree, f'{digest}  link\n'.encode()))
+    rejects(lambda: verify_manifest(fake_tree, f'{digest}  missing\n'.encode()))
     archive_tree(source, root / 'one.tar.gz')
     os.utime(source / 'hello', (2000000000, 2000000000))
     archive_tree(source, root / 'two.tar.gz')
     assert sha256(root / 'one.tar.gz') == sha256(root / 'two.tar.gz')
-print('newc headers/padding/device nodes, deterministic tar, module dependency ordering and fail-closed checks passed')
+print('newc headers/padding/device nodes, deterministic tar, manifest symlink checks, module dependency ordering and fail-closed checks passed')

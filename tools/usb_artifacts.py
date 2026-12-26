@@ -174,7 +174,7 @@ def manifest_tree(root, output, paths=None):
     paths = list(paths) if paths is not None else sorted(root.rglob('*'))
     lines = []
     for path in sorted(paths):
-        if path == output or not path.is_file():
+        if path == output or path.is_symlink() or not path.is_file():
             continue
         name = path.relative_to(root).as_posix()
         assert not re.search(r'\s', name) and '..' not in name

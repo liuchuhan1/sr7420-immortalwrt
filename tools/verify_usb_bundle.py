@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify actual USB release archives without booting or writing a device."""
-import argparse, hashlib, io, json, posixpath, re, stat, struct, subprocess, tarfile, tempfile
+import argparse, hashlib, io, json, re, stat, struct, subprocess, tarfile, tempfile
 from pathlib import Path, PurePosixPath
 from luci_radio_labels import INSERT as RADIO_LABEL_INSERT, ASSET_SUFFIX
 from build_usb_bundle import verify_accounts
@@ -25,26 +25,16 @@ def contents(data, *, executables=()):
     return result
 
 
-def resolve(tree, name, seen=None):
-    seen = set() if seen is None else seen
-    assert name not in seen and name in tree, ('Missing or cyclic archive member', name)
-    seen.add(name)
-    value = tree[name]
-    if isinstance(value, tuple):
-        target = value[1]
-        name = posixpath.normpath(target.lstrip('/') if target.startswith('/') else posixpath.join(posixpath.dirname(name), target))
-        assert name != '..' and not name.startswith('../')
-        return resolve(tree, name, seen)
-    return value
-
-
 def manifest(tree, data, prefix=''):
     count = 0
     for line in data.decode().splitlines():
         digest, name = line.split('  ', 1)
         assert re.fullmatch('[0-9a-f]{64}', digest)
         assert not name.startswith('/') and '..' not in PurePosixPath(name).parts
-        assert hashlib.sha256(resolve(tree, prefix + name)).hexdigest() == digest, name
+        member = prefix + name
+        value = tree.get(member)
+        assert isinstance(value, bytes), ('Manifest entry must be a regular file, not symlink or missing', member)
+        assert hashlib.sha256(value).hexdigest() == digest, name
         count += 1
     assert count
     return count

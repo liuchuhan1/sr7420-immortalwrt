@@ -143,7 +143,7 @@ def main():
     patch_header_file(root / 'usr/share/ucode/luci/template/header.ut')
     # Only immutable runtime files are checked on subsequent boots. UCI defaults,
     # passwords and normal configuration may legitimately change after first boot.
-    immutable = [p for p in root.rglob('*') if p.is_file() and any(
+    immutable = [p for p in root.rglob('*') if p.is_file() and not p.is_symlink() and any(
         p.relative_to(root).as_posix().startswith(prefix) for prefix in
         ['bin/', 'sbin/', 'usr/bin/', 'usr/sbin/', 'lib/modules/', 'lib/lib', 'usr/lib/lib'])]
     manifest_tree(root, payload / 'root.sha256', immutable)
