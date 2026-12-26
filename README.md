@@ -2,11 +2,11 @@
 
 这是 SR7420 开发移植、补丁与 USB 系统切换工具的源码仓库。这里提供的是原厂系统完成硬件初始化后通过 `kexec` 启动的 U 盘系统，**不是**原厂网页升级页可直接接受的刷机包。
 
-## 当前推荐版本：USB44 方案 3 完整系统（2026-12-18）
+## 当前推荐版本：USB44 方案 3 完整系统（2026-12-26）
 
-- [完整系统预发布与安装说明](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-plan3-full-20261218)
-- [Windows x64 一键安装器 v1.3](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261218/SR7420-USB44-Plan3-GUI-v1.3.exe)
-- [完整 USB 离线包](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261218/sr7420-usb44-offline.tar.gz) · [配套启动器](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261218/sr7420-usb44-launcher.tar.gz) · [SHA-256 清单](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261218/SHA256SUMS)
+- [完整系统预发布与安装说明](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/tag/usb44-plan3-full-20261226)
+- [Windows x64 一键安装器 v1.4](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261226/SR7420-USB44-Plan3-GUI-v1.4.exe)
+- [完整 USB 离线包](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261226/sr7420-usb44-offline.tar.gz) · [配套启动器](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261226/sr7420-usb44-launcher.tar.gz) · [SHA-256 清单](https://github.com/liuchuhan1/sr7420-immortalwrt/releases/download/usb44-plan3-full-20261226/SHA256SUMS)
 - [签名全量 kmod 软件源 `plan3-20261218`](https://github.com/liuchuhan1/sr7420-kmods-woe-tx/tree/plan3-20261218) · [方案 3 实测记录](docs/SR7420-MEMORY-RECLAIM-PLAN3.md)
 
 当前完整发行已经集成：
@@ -21,7 +21,7 @@
 ### Windows 一键安装与启动
 
 1. 用网线连接路由器，插入一块已备份的 U 盘。首次安装会清空所选 U 盘。
-2. 运行 Windows v1.3 安装器，在「U 盘固件」页填入原厂 LAN 地址与已有 root Telnet 凭据，检测并选择目标 U 盘。
+2. 运行 Windows v1.4 安装器，在「U 盘固件」页填入原厂 LAN 地址与已有 root Telnet 凭据，检测并选择目标 U 盘。
 3. 点击「安装并启动…」并核对设备提示。安装器会校验下载、安装完整系统，启动后尝试外部管理确认。离线可先由 GUI 下载配套 ZIP，再选择本地包安装。
 
 也可使用发行页的 `sr7420-usb-one-click-install.sh` 和 `sr7420-usb-one-click-boot.sh`。启动走原厂初始化后的 `kexec` 路径；完整包与启动器必须使用同一发行标签。
@@ -48,11 +48,12 @@
 
 - `main`：唯一当前源码和文档入口。
 - 其余本地历史分支仅保存旧发行源码快照，不提供当前使用说明。
-- 最新完整系统标签：`usb44-plan3-full-20261218`。
+- 最新完整系统标签：`usb44-plan3-full-20261226`（修复了 [Issue #2](https://github.com/liuchuhan1/sr7420-immortalwrt/issues/2) 的清单符号链接校验问题，配套 Windows 安装器 v1.4）。
+- `usb44-plan3-full-20261218` 存在 [Issue #2](https://github.com/liuchuhan1/sr7420-immortalwrt/issues/2) 清单包含符号链接导致安装报错的问题，已被 `usb44-plan3-full-20261226` 替代。
 - `usb44-memory-plan3-20261217` 是旧的增量更新标签，仅用于历史验证记录，不再作为安装入口。
 - 更早的 `usb44-woe-tx*`、`usb44-r2*`、`usb44-dev*` 标签均为历史预发布。其正文中的“未完成/待验证”只描述当时的版本，不适用于当前方案 3。
 
-## 当前状态（2026-12-18）
+## 当前状态（2026-12-26）
 
 | 项目 | 状态 |
 | --- | --- |
